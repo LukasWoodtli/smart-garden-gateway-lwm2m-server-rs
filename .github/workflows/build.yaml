@@ -129,8 +129,6 @@ jobs:
   lint:
     name: Lint
     runs-on: ubuntu-26.04
-    permissions:
-        security-events: write # Required by zizmor-action to upload SARIF files.
     steps:
       - name: Check out repo
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -146,11 +144,15 @@ jobs:
         run: |
           cargo binstall cargo-sort@1.0.9 --no-confirm --disable-strategies compile
           cargo sort --check --check-format --grouped
+        env:
+          GITHUB_TOKEN: $(github_token)
 
       - name: Find typos
         run: |
           cargo binstall typos-cli@1.29.5 --no-confirm --disable-strategies compile
           typos
+        env:
+          GITHUB_TOKEN: $(github_token)
 
       - name: Lint shell scripts
         uses: ludeeus/action-shellcheck@00cae500b08a931fb5698e11e79bfbd38e612a38 # 2.0.0
@@ -175,3 +177,5 @@ jobs:
 
       - name: Run zizmor
         uses: zizmorcore/zizmor-action@cc914d7f3750a2d13d75c7f184a1060aa0e9d482 # v0.6.4
+        with:
+          advanced-security: false
