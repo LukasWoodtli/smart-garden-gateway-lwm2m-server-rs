@@ -13,7 +13,7 @@ name = "lwm2mserver_rs"
 path = "src/lib.rs"
 
 [dev-dependencies]
-proptest = "=1.8.0" # held back for Rust 1.75.0 (1.9 needs 1.82)
+proptest = { version = "=1.8.0", default-features = false, features = ["std"] } # held back for Rust 1.75.0 (1.9 needs 1.82)
 tempfile = "=3.24.0" # held back for Rust 1.75.0
 # test-util enables tokio::time::pause() / start_paused for timing tests
 tokio = { version = "1", features = ["test-util"] }
@@ -23,24 +23,23 @@ aes            = "0.8"
 anyhow         = "1"
 base64         = "0.22"
 ciborium       = "0.2"
-clap           = { version = "4.5.61", features = ["derive"] }
+clap           = { version = "4.5.61", default-features = false, features = ["std", "derive", "help", "usage", "error-context"] }
 coap-lite      = "0.11"
-p256           = { version = "0.13", features = ["ecdh", "pkcs8", "ecdsa"] }
+p256           = { version = "0.13", default-features = false, features = ["ecdh", "pkcs8", "ecdsa", "std"] }
 quick-xml      = "0.36"
-rand_core      = { version = "0.6", features = ["getrandom"] }
-
-serde          = { version = "1", features = ["derive"] }
-serde_json     = "1"
-socket2        = { version = "0.5", features = ["all"] }
+rand_core      = { version = "0.6", default-features = false, features = ["getrandom"] }
+serde          = { version = "1", default-features = false, features = ["std", "derive"] }
+serde_json     = { version = "1", default-features = false, features = ["std"] }
+socket2        = { version = "0.5", default-features = false, features = ["all"] }
 thiserror      = "1"
-tokio          = { version = "1", features = ["net", "time", "sync", "rt-multi-thread", "macros", "signal", "io-util"] }
-tokio-util     = { version = "0.7", features = ["rt"] }
+tokio          = { version = "1", default-features = false, features = ["net", "time", "sync", "rt-multi-thread", "macros", "signal", "io-util"] }
+tokio-util     = { version = "0.7", default-features = false, features = ["rt"] }
 tower          = { version = "0.5", features = ["limit", "steer", "util"] }
 # 0.9.x: last series supporting Rust 1.75 (0.10 needs 1.85)
 # coalesce held back at 0.9.3: 0.9.4 pulls hashbrown 0.17 (Rust 1.85)
 tower-resilience-coalesce = "=0.9.3"
-tracing        = "0.1"
-tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+tracing        = { version = "0.1", default-features = false }
+tracing-subscriber = { version = "0.3", default-features = false, features = ["env-filter", "fmt", "ansi"] }
 x509-cert      = { version = "0.2", default-features = false }
 
 # Transitive dependencies held back for Yocto/Rust 1.75.0
