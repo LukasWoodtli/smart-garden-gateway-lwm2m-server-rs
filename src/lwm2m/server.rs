@@ -3,11 +3,14 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 use std::{
+    future::Future,
     net::SocketAddr,
+    pin::Pin,
     sync::{
         atomic::{AtomicU32, Ordering},
         Arc,
     },
+    task::{Context, Poll},
     time::Duration,
 };
 
@@ -18,8 +21,10 @@ use rand_core::RngCore;
 use tokio::{
     net::UdpSocket,
     sync::{mpsc, oneshot},
+    task::{JoinError, JoinSet},
 };
 use tokio_util::sync::CancellationToken;
+use tower::{util::BoxService, Service, ServiceBuilder, ServiceExt};
 use tracing::{debug, error, info, warn};
 
 use crate::{
@@ -44,9 +49,129 @@ const BS_PATH: &str = "bs";
 const DP_PATH: &str = "dp";
 const RD_PATH: &str = "rd";
 const MAX_PACKET: usize = 1500;
+/// Upper bound for packets handled at the same time. When it is reached, the
+/// receive loop waits, so a burst cannot spawn an unbounded number of tasks.
+const MAX_CONCURRENT_PACKETS: usize = 64;
 /// RFC 7252 retransmit defaults: up to 4 re-sends, 2 s initial backoff.
 const MAX_RETRANSMIT: u8 = 4;
 const ACK_TIMEOUT_SECS: u64 = 2;
+
+/// A CoAP message received from a device. The datagram is parsed once, in
+/// the receive loop.
+#[derive(Clone)]
+pub struct InboundMessage {
+    pub addr: SocketAddr,
+    pub packet: Packet,
+}
+
+/// A response datagram and the traffic class it must be sent with.
+#[derive(Clone)]
+pub struct OutboundMessage {
+    pub addr: SocketAddr,
+    pub bytes: Vec<u8>,
+    pub encrypted: bool,
+}
+
+/// Errors produced by the CoAP message-handling service.
+#[derive(Debug, Clone, thiserror::Error)]
+pub enum ServerError {
+    /// The handler failed (for example, a response could not be encoded).
+    #[error("{0}")]
+    Handler(String),
+}
+
+/// Work that must only start after the response reached the socket, such as
+/// a downlink request to the device that just registered.
+pub type FollowUp = Pin<Box<dyn Future<Output = ()> + Send>>;
+
+/// The result of handling one datagram: the response to send back (if any)
+/// and the follow-up to start after that response is sent.
+#[derive(Clone, Default)]
+pub struct Reply {
+    pub response: Option<OutboundMessage>,
+    follow_up: Arc<std::sync::Mutex<Option<FollowUp>>>,
+}
+
+impl Reply {
+    fn with_follow_up(
+        response: OutboundMessage,
+        follow_up: impl Future<Output = ()> + Send + 'static,
+    ) -> Self {
+        Self {
+            response: Some(response),
+            follow_up: Arc::new(std::sync::Mutex::new(Some(Box::pin(follow_up)))),
+        }
+    }
+
+    /// Takes the follow-up. Clones share it, so a replayed reply never starts
+    /// the same work twice.
+    pub fn take_follow_up(&self) -> Option<FollowUp> {
+        self.follow_up.lock().unwrap().take()
+    }
+}
+
+/// Follow-up that hands operations to the CoAP client.
+fn dispatch(
+    dispatch_tx: &mpsc::Sender<DispatchRequest>,
+    request: DispatchRequest,
+) -> impl Future<Output = ()> + Send + 'static {
+    let dispatch_tx = dispatch_tx.clone();
+    async move {
+        let _ = dispatch_tx.send(request).await;
+    }
+}
+
+impl From<Option<OutboundMessage>> for Reply {
+    fn from(response: Option<OutboundMessage>) -> Self {
+        Self {
+            response,
+            ..Self::default()
+        }
+    }
+}
+
+/// Tower service that parses an incoming datagram, runs the matching LwM2M
+/// handler and returns the response to send back (if any).
+#[derive(Clone)]
+pub struct MessageHandler {
+    ctx: ServerCtx,
+}
+
+impl MessageHandler {
+    pub fn new(ctx: ServerCtx) -> Self {
+        Self { ctx }
+    }
+}
+
+impl Service<InboundMessage> for MessageHandler {
+    type Response = Reply;
+    type Error = ServerError;
+    type Future =
+        Pin<Box<dyn Future<Output = std::result::Result<Self::Response, Self::Error>> + Send>>;
+
+    fn poll_ready(&mut self, _cx: &mut Context<'_>) -> Poll<std::result::Result<(), Self::Error>> {
+        Poll::Ready(Ok(()))
+    }
+
+    fn call(&mut self, msg: InboundMessage) -> Self::Future {
+        let ctx = self.ctx.clone();
+        Box::pin(async move {
+            handle_packet(msg.packet, msg.addr, &ctx)
+                .await
+                .map_err(|e| ServerError::Handler(e.to_string()))
+        })
+    }
+}
+
+type CoapService = BoxService<InboundMessage, Reply, ServerError>;
+type CoapFuture = <CoapService as Service<InboundMessage>>::Future;
+
+fn coap_service(ctx: ServerCtx) -> CoapService {
+    ServiceBuilder::new()
+        .boxed()
+        .concurrency_limit(MAX_CONCURRENT_PACKETS)
+        .service(MessageHandler::new(ctx))
+}
 
 #[allow(clippy::too_many_arguments)]
 pub async fn run(
@@ -60,35 +185,95 @@ pub async fn run(
     block_acks: BlockAckMap,
     cancel: CancellationToken,
 ) -> Result<()> {
+    let ctx = ServerCtx {
+        socket,
+        registry,
+        bootstrap_registry,
+        coap_dispatch_tx,
+        event_sender,
+        ipso,
+        persistence,
+        block_acks,
+    };
+    serve(ctx, cancel).await
+}
+
+async fn serve(ctx: ServerCtx, cancel: CancellationToken) -> Result<()> {
+    let socket = ctx.socket.clone();
+    let mut service = coap_service(ctx);
+
     let mut buf = vec![0u8; MAX_PACKET];
+    // Packets are handled concurrently so a slow handler cannot stall the
+    // receive loop.
+    let mut tasks: JoinSet<std::result::Result<Reply, ServerError>> = JoinSet::new();
     loop {
         tokio::select! {
             _ = cancel.cancelled() => {
-                tracing::info!("CoAP server shutting down");
+                info!("CoAP server shutting down");
                 return Ok(());
             }
-            result = socket.recv_from(&mut buf) => {
-                match result {
-                    Ok((len, addr)) => {
-                        tracing::debug!(%addr, bytes = len, "CoAP packet received");
-                        let ctx = ServerCtx {
-                            socket: &socket,
-                            registry: &registry,
-                            bootstrap_registry: &bootstrap_registry,
-                            coap_dispatch_tx: &coap_dispatch_tx,
-                            event_sender: &event_sender,
-                            ipso: &ipso,
-                            persistence: &persistence,
-                            block_acks: &block_acks,
-                        };
-                        if let Err(e) = handle_packet(&buf[..len], addr, &ctx).await {
-                            warn!(%addr, "Error handling CoAP packet: {e}");
-                        }
-                    }
-                    Err(e) => error!("UDP recv error: {e}"),
+            accepted = accept_packet(&mut service, &socket, &mut buf) => {
+                if let Some(handling) = accepted {
+                    tasks.spawn(handling);
+                }
+            }
+            Some(joined) = tasks.join_next(), if !tasks.is_empty() => {
+                finish_packet(joined, &socket).await;
+            }
+        }
+    }
+}
+
+/// Waits for a free handler slot, then receives the next datagram and starts
+/// handling it. Datagrams that are not valid CoAP are dropped.
+async fn accept_packet(
+    service: &mut CoapService,
+    socket: &UdpSocket,
+    buf: &mut [u8],
+) -> Option<CoapFuture> {
+    let service = match service.ready().await {
+        Ok(service) => service,
+        Err(e) => {
+            error!("CoAP service not ready: {e}");
+            return None;
+        }
+    };
+    match socket.recv_from(buf).await {
+        Ok((len, addr)) => {
+            debug!(%addr, bytes = len, "CoAP packet received");
+            match Packet::from_bytes(&buf[..len]) {
+                Ok(packet) => Some(service.call(InboundMessage { addr, packet })),
+                Err(e) => {
+                    warn!(%addr, "Dropping invalid CoAP datagram: {e:?}");
+                    None
                 }
             }
         }
+        Err(e) => {
+            error!("UDP recv error: {e}");
+            None
+        }
+    }
+}
+
+/// Sends the response of a handled packet, then starts its follow-up, so
+/// the device sees the response first.
+async fn finish_packet(
+    joined: std::result::Result<std::result::Result<Reply, ServerError>, JoinError>,
+    socket: &UdpSocket,
+) {
+    let reply = match joined {
+        Ok(Ok(reply)) => reply,
+        Ok(Err(e)) => return warn!("Error handling CoAP packet: {e}"),
+        Err(e) => return error!("CoAP handler task failed: {e}"),
+    };
+    if let Some(response) = &reply.response {
+        if let Err(e) = send_response(socket, response).await {
+            warn!(addr = %response.addr, "Error sending CoAP response: {e}");
+        }
+    }
+    if let Some(follow_up) = reply.take_follow_up() {
+        tokio::spawn(follow_up);
     }
 }
 
@@ -99,20 +284,27 @@ pub struct DispatchRequest {
 }
 
 /// Shared server state threaded through packet handlers.
-struct ServerCtx<'a> {
-    socket: &'a Arc<UdpSocket>,
-    registry: &'a DeviceRegistry,
-    bootstrap_registry: &'a BootstrapRegistry,
-    coap_dispatch_tx: &'a mpsc::Sender<DispatchRequest>,
-    event_sender: &'a EventSender,
-    ipso: &'a SharedIpso,
-    persistence: &'a Arc<PersistenceStore>,
-    block_acks: &'a BlockAckMap,
+#[derive(Clone)]
+pub struct ServerCtx {
+    socket: Arc<UdpSocket>,
+    registry: DeviceRegistry,
+    bootstrap_registry: BootstrapRegistry,
+    coap_dispatch_tx: mpsc::Sender<DispatchRequest>,
+    event_sender: EventSender,
+    ipso: SharedIpso,
+    persistence: Arc<PersistenceStore>,
+    block_acks: BlockAckMap,
 }
 
-async fn handle_packet(data: &[u8], addr: SocketAddr, ctx: &ServerCtx<'_>) -> Result<()> {
-    let packet =
-        Packet::from_bytes(data).map_err(|e| crate::error::Error::Coap(format!("{e:?}")))?;
+async fn send_response(socket: &UdpSocket, response: &OutboundMessage) -> Result<()> {
+    if response.encrypted {
+        send_encrypted_packet(socket, &response.bytes, response.addr).await
+    } else {
+        send_bootstrap_packet(socket, &response.bytes, response.addr).await
+    }
+}
+
+async fn handle_packet(packet: Packet, addr: SocketAddr, ctx: &ServerCtx) -> Result<Reply> {
     debug!(%addr, coap = %super::coap_summary(&packet), "CoAP rx");
 
     if let Some(endpoint) = ctx.registry.touch(addr).await {
@@ -124,10 +316,10 @@ async fn handle_packet(data: &[u8], addr: SocketAddr, ctx: &ServerCtx<'_>) -> Re
         // Device initiating a request to the server (registration, update).
         MessageType::Confirmable | MessageType::NonConfirmable => match packet.header.code {
             MessageClass::Request(Method::Post) => {
-                handle_post(packet, addr, ctx).await?;
+                return handle_post(packet, addr, ctx).await;
             }
             MessageClass::Request(Method::Delete) => {
-                handle_delete(packet, addr, ctx).await?;
+                return handle_delete(packet, addr, ctx).await.map(Reply::from);
             }
             other => {
                 warn!(%addr, ?other, "Unexpected CoAP request method");
@@ -138,9 +330,9 @@ async fn handle_packet(data: &[u8], addr: SocketAddr, ctx: &ServerCtx<'_>) -> Re
             handle_ack(
                 packet,
                 addr,
-                ctx.registry,
-                ctx.bootstrap_registry,
-                ctx.block_acks,
+                &ctx.registry,
+                &ctx.bootstrap_registry,
+                &ctx.block_acks,
             )
             .await?;
         }
@@ -167,10 +359,10 @@ async fn handle_packet(data: &[u8], addr: SocketAddr, ctx: &ServerCtx<'_>) -> Re
             }
         }
     }
-    Ok(())
+    Ok(Reply::default())
 }
 
-async fn handle_post(packet: Packet, addr: SocketAddr, ctx: &ServerCtx<'_>) -> Result<()> {
+async fn handle_post(packet: Packet, addr: SocketAddr, ctx: &ServerCtx) -> Result<Reply> {
     let path = uri_path(&packet);
     let path_parts: Vec<&str> = path.trim_start_matches('/').split('/').collect();
 
@@ -180,29 +372,28 @@ async fn handle_post(packet: Packet, addr: SocketAddr, ctx: &ServerCtx<'_>) -> R
             handle_bootstrap(
                 packet,
                 addr,
-                ctx.socket,
-                ctx.bootstrap_registry,
-                ctx.event_sender,
-                ctx.persistence,
+                &ctx.socket,
+                &ctx.bootstrap_registry,
+                &ctx.event_sender,
+                &ctx.persistence,
             )
-            .await?;
+            .await
         }
         // POST /rd?ep=<name>&lt=<lifetime>&b=U  — new registration
         [p] if *p == RD_PATH => {
             handle_registration(
                 packet,
                 addr,
-                ctx.socket,
-                ctx.registry,
-                ctx.bootstrap_registry,
-                ctx.coap_dispatch_tx,
-                ctx.persistence,
+                &ctx.registry,
+                &ctx.bootstrap_registry,
+                &ctx.coap_dispatch_tx,
+                &ctx.persistence,
             )
-            .await?;
+            .await
         }
         // POST /rd/<id>  — registration update (heartbeat)
         [p, _id] if *p == RD_PATH => {
-            handle_update(packet, addr, ctx.socket, ctx.registry, ctx.coap_dispatch_tx).await?;
+            handle_update(packet, addr, &ctx.registry, &ctx.coap_dispatch_tx).await
         }
         // POST /dp  — device data push (SenML+CBOR state report after registration)
         [p] if *p == DP_PATH => {
@@ -210,28 +401,32 @@ async fn handle_post(packet: Packet, addr: SocketAddr, ctx: &ServerCtx<'_>) -> R
             handle_dp(
                 packet,
                 addr,
-                ctx.socket,
-                ctx.registry,
-                ctx.event_sender,
+                &ctx.registry,
+                &ctx.event_sender,
                 &ipso,
-                ctx.persistence,
+                &ctx.persistence,
             )
-            .await?;
+            .await
+            .map(Reply::from)
         }
         _ => {
             warn!(%addr, path, "POST to unknown path");
-            send_encrypted_response(ctx.socket, addr, &packet, Status::NotFound, None).await?;
+            let response = encrypted_response(addr, &packet, Status::NotFound, None)?;
+            Ok(Some(response).into())
         }
     }
-    Ok(())
 }
 
-async fn handle_delete(packet: Packet, addr: SocketAddr, ctx: &ServerCtx<'_>) -> Result<()> {
-    send_encrypted_response(ctx.socket, addr, &packet, Status::Deleted, None).await?;
+async fn handle_delete(
+    packet: Packet,
+    addr: SocketAddr,
+    ctx: &ServerCtx,
+) -> Result<Option<OutboundMessage>> {
+    let response = encrypted_response(addr, &packet, Status::Deleted, None)?;
 
     let Some(endpoint) = ctx.registry.remove_by_addr(addr).await else {
         warn!(%addr, "DELETE from unknown device, ignoring");
-        return Ok(());
+        return Ok(Some(response));
     };
 
     // A device-initiated DELETE means the device is going offline temporarily (e.g. firmware
@@ -241,12 +436,12 @@ async fn handle_delete(packet: Packet, addr: SocketAddr, ctx: &ServerCtx<'_>) ->
     info!(device = %endpoint, activity = "registration", "Device deregistered");
 
     let snapshots = ctx.registry.snapshot().await;
-    let ps = Arc::clone(ctx.persistence);
+    let ps = Arc::clone(&ctx.persistence);
     tokio::spawn(async move {
         let _ = tokio::task::spawn_blocking(move || ps.save_registry(&snapshots)).await;
     });
 
-    Ok(())
+    Ok(Some(response))
 }
 
 async fn handle_bootstrap(
@@ -256,7 +451,7 @@ async fn handle_bootstrap(
     bootstrap_registry: &BootstrapRegistry,
     event_sender: &EventSender,
     persistence: &Arc<PersistenceStore>,
-) -> Result<()> {
+) -> Result<Reply> {
     let query = uri_query(&packet);
     let params = parse_query(&query);
 
@@ -264,9 +459,8 @@ async fn handle_bootstrap(
     let endpoint = super::sgtin_from_ep(ep_raw).to_owned();
     if endpoint.is_empty() {
         warn!(%addr, "Bootstrap request missing ep parameter");
-        let bytes = make_response_bytes(&packet, Status::BadRequest, None)?;
-        send_bootstrap_packet(socket, &bytes, addr).await?;
-        return Ok(());
+        let response = plain_response(addr, &packet, Status::BadRequest, None)?;
+        return Ok(Some(response).into());
     }
 
     // Every /bs gets an event — assign a stable ID first.
@@ -275,15 +469,15 @@ async fn handle_bootstrap(
     info!(device = %endpoint, id, %addr, activity = "inclusion", "Received device inclusion request");
 
     // Case 1: user has approved — ACK, consume approval, start write phase.
+    // The write phase is a follow-up, so it starts after the ACK is sent.
     if bootstrap_registry.is_approved(&endpoint).await {
         bootstrap_registry.consume_approval(&endpoint).await;
-        let bytes = make_response_bytes(&packet, Status::Changed, None)?;
-        send_bootstrap_packet(socket, &bytes, addr).await?;
+        let response = plain_response(addr, &packet, Status::Changed, None)?;
         info!(device = %endpoint, activity = "inclusion", "Start inclusion");
 
         let Some(server_uri) = bootstrap_registry.server_uri().map(str::to_owned) else {
             warn!(device = %endpoint, activity = "inclusion", "Bootstrap: SERVER_URI not configured — skipping write phase");
-            return Ok(());
+            return Ok(Some(response).into());
         };
 
         let socket_c = socket.clone();
@@ -291,7 +485,7 @@ async fn handle_bootstrap(
         let es = event_sender.clone();
         let ep = endpoint.clone();
         let ps = Arc::clone(persistence);
-        tokio::spawn(async move {
+        let write_phase = async move {
             es.send_includable(id, &ep, true, false);
             match bootstrap_write_phase(ep.clone(), addr, socket_c, br.clone(), server_uri).await {
                 Ok(()) => {
@@ -312,15 +506,15 @@ async fn handle_bootstrap(
                     br.remove_includable_id(&ep).await;
                 }
             }
-        });
-        return Ok(());
+        };
+        return Ok(Reply::with_follow_up(response, write_phase));
     }
 
     // Case 2: cert not yet cached — start GET /0/0 if not already in flight.
     if !bootstrap_registry.has_cert(&endpoint).await {
         let Some((token, mid)) = bootstrap_registry.begin(endpoint.clone(), addr).await else {
             info!(device = %endpoint, activity = "inclusion", "Bootstrap: GET /0/0 already in flight");
-            return Ok(());
+            return Ok(Reply::default());
         };
         info!(device = %endpoint, activity = "inclusion", "Device needs authentication");
 
@@ -344,7 +538,7 @@ async fn handle_bootstrap(
     }
     // else: cert cached, awaiting user approval — event already emitted, nothing more to do.
 
-    Ok(())
+    Ok(Reply::default())
 }
 
 fn make_response_bytes(
@@ -385,26 +579,42 @@ async fn send_encrypted_packet(socket: &UdpSocket, bytes: &[u8], addr: SocketAdd
     Ok(())
 }
 
-async fn send_encrypted_response(
-    socket: &UdpSocket,
+/// Build a response to `request` that is sent with MAC-layer encryption.
+fn encrypted_response(
     addr: SocketAddr,
     request: &Packet,
     status: Status,
     payload: Option<Vec<u8>>,
-) -> Result<()> {
-    let bytes = make_response_bytes(request, status, payload)?;
-    send_encrypted_packet(socket, &bytes, addr).await
+) -> Result<OutboundMessage> {
+    Ok(OutboundMessage {
+        addr,
+        bytes: make_response_bytes(request, status, payload)?,
+        encrypted: true,
+    })
+}
+
+/// Build a response to `request` that is sent unencrypted (bootstrap phase).
+fn plain_response(
+    addr: SocketAddr,
+    request: &Packet,
+    status: Status,
+    payload: Option<Vec<u8>>,
+) -> Result<OutboundMessage> {
+    Ok(OutboundMessage {
+        addr,
+        bytes: make_response_bytes(request, status, payload)?,
+        encrypted: false,
+    })
 }
 
 async fn handle_registration(
     packet: Packet,
     addr: SocketAddr,
-    socket: &Arc<UdpSocket>,
     registry: &DeviceRegistry,
     bootstrap_registry: &BootstrapRegistry,
     coap_dispatch_tx: &mpsc::Sender<DispatchRequest>,
     persistence: &Arc<PersistenceStore>,
-) -> Result<()> {
+) -> Result<Reply> {
     let query = uri_query(&packet);
     let params = parse_query(&query);
 
@@ -422,8 +632,8 @@ async fn handle_registration(
 
     if endpoint.is_empty() {
         warn!(%addr, "Registration missing ep parameter");
-        send_encrypted_response(socket, addr, &packet, Status::BadRequest, None).await?;
-        return Ok(());
+        let response = encrypted_response(addr, &packet, Status::BadRequest, None)?;
+        return Ok(Some(response).into());
     }
 
     // Parse link-format body for registered objects and their versions.
@@ -446,11 +656,13 @@ async fn handle_registration(
     let mut response = make_response(&packet, Status::Created);
     response.add_option(CoapOption::LocationPath, b"rd".to_vec());
     response.add_option(CoapOption::LocationPath, id.to_string().into_bytes());
-
-    let bytes = response
-        .to_bytes()
-        .map_err(|e| crate::error::Error::Coap(format!("{e:?}")))?;
-    send_encrypted_packet(socket, &bytes, addr).await?;
+    let response = OutboundMessage {
+        addr,
+        bytes: response
+            .to_bytes()
+            .map_err(|e| crate::error::Error::Coap(format!("{e:?}")))?,
+        encrypted: true,
+    };
 
     if !bootstrap_registry.is_included(&endpoint).await {
         info!(activity = "registration", device = %endpoint, "Device registered but is not included. Sending factory reset");
@@ -464,12 +676,10 @@ async fn handle_registration(
             },
             response_tx,
         );
-        let _ = coap_dispatch_tx
-            .send(DispatchRequest {
-                addr,
-                ops: vec![op],
-            })
-            .await;
+        let factory_reset = DispatchRequest {
+            addr,
+            ops: vec![op],
+        };
 
         let registry = registry.clone();
         let ps = Arc::clone(persistence);
@@ -482,7 +692,8 @@ async fn handle_registration(
             let _ = tokio::task::spawn_blocking(move || ps.save_registry(&snapshots)).await;
         });
 
-        return Ok(());
+        let follow_up = dispatch(coap_dispatch_tx, factory_reset);
+        return Ok(Reply::with_follow_up(response, follow_up));
     }
 
     info!(activity = "registration", device = %endpoint, "Device registered");
@@ -493,17 +704,16 @@ async fn handle_registration(
         let _ = tokio::task::spawn_blocking(move || ps.save_registry(&snapshots)).await;
     });
 
-    Ok(())
+    Ok(Some(response).into())
 }
 
 async fn handle_update(
     packet: Packet,
     addr: SocketAddr,
-    socket: &Arc<UdpSocket>,
     registry: &DeviceRegistry,
     coap_dispatch_tx: &mpsc::Sender<DispatchRequest>,
-) -> Result<()> {
-    send_encrypted_response(socket, addr, &packet, Status::Changed, None).await?;
+) -> Result<Reply> {
+    let response = encrypted_response(addr, &packet, Status::Changed, None)?;
 
     // Always reset the expiry timer; apply a new lifetime if lt= was included.
     let query = uri_query(&packet);
@@ -512,13 +722,14 @@ async fn handle_update(
         .and_then(|v| v.parse::<u32>().ok());
     registry.renew_registration(addr, new_lt).await;
 
-    // Drain pending ops and hand them to the dispatch task.
+    // Drain pending ops; they are dispatched after the 2.04 is sent.
     let ops = registry.drain_pending(addr).await;
-    if !ops.is_empty() {
-        info!(%addr, count = ops.len(), "Dispatching pending ops on device update");
-        let _ = coap_dispatch_tx.send(DispatchRequest { addr, ops }).await;
+    if ops.is_empty() {
+        return Ok(Some(response).into());
     }
-    Ok(())
+    info!(%addr, count = ops.len(), "Dispatching pending ops on device update");
+    let follow_up = dispatch(coap_dispatch_tx, DispatchRequest { addr, ops });
+    Ok(Reply::with_follow_up(response, follow_up))
 }
 
 async fn handle_ack(
@@ -589,21 +800,20 @@ async fn handle_ack(
 async fn handle_dp(
     packet: Packet,
     addr: SocketAddr,
-    socket: &Arc<UdpSocket>,
     registry: &DeviceRegistry,
     event_sender: &EventSender,
     ipso: &IpsoModel,
     persistence: &Arc<PersistenceStore>,
-) -> Result<()> {
-    send_encrypted_response(socket, addr, &packet, Status::Changed, None).await?;
+) -> Result<Option<OutboundMessage>> {
+    let response = encrypted_response(addr, &packet, Status::Changed, None)?;
 
     if packet.payload.is_empty() {
-        return Ok(());
+        return Ok(Some(response));
     }
 
     let Some(endpoint) = registry.endpoint_by_addr(addr).await else {
         warn!(%addr, "Unknown device, ignoring /dp payload");
-        return Ok(());
+        return Ok(Some(response));
     };
 
     let obj_versions = registry
@@ -664,7 +874,7 @@ async fn handle_dp(
         }
     }
 
-    Ok(())
+    Ok(Some(response))
 }
 
 // ── SenML+CBOR → event payload ────────────────────────────────────────────────
@@ -1208,4 +1418,313 @@ fn token_array(token: &[u8]) -> [u8; 8] {
     let len = token.len().min(8);
     arr[..len].copy_from_slice(&token[..len]);
     arr
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::lwm2m::ipso::IpsoModel;
+    use std::sync::RwLock;
+
+    pub(crate) fn registration_packet(mid: u16) -> Packet {
+        let mut pkt = Packet::new();
+        pkt.header.set_type(MessageType::Confirmable);
+        pkt.header.code = MessageClass::Request(Method::Post);
+        pkt.header.message_id = mid;
+        pkt.set_token(vec![0x01]);
+        pkt.add_option(CoapOption::UriPath, b"rd".to_vec());
+        pkt.add_option(CoapOption::UriQuery, b"ep=test-device".to_vec());
+        pkt.add_option(CoapOption::UriQuery, b"lt=3600".to_vec());
+        pkt.add_option(CoapOption::UriQuery, b"b=U".to_vec());
+        pkt
+    }
+
+    pub(crate) async fn test_ctx() -> (
+        ServerCtx,
+        tempfile::TempDir,
+        mpsc::Receiver<DispatchRequest>,
+    ) {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let socket = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let (dispatch_tx, dispatch_rx) = mpsc::channel(8);
+        let ctx = ServerCtx {
+            socket,
+            registry: DeviceRegistry::new(),
+            bootstrap_registry: BootstrapRegistry::new(vec![0u8; 16], Some("coap://[::1]".into())),
+            coap_dispatch_tx: dispatch_tx,
+            event_sender: EventSender::new(),
+            ipso: Arc::new(RwLock::new(Arc::new(IpsoModel::default()))),
+            persistence: Arc::new(PersistenceStore::new(
+                tmp.path().join("persist"),
+                "coap://[::1]",
+            )),
+            block_acks: crate::lwm2m::new_block_ack_map(),
+        };
+        (ctx, tmp, dispatch_rx)
+    }
+
+    fn peer() -> SocketAddr {
+        "127.0.0.1:5683".parse().unwrap()
+    }
+
+    #[tokio::test]
+    async fn registration_returns_created_with_location_path() {
+        let (ctx, _tmp, _rx) = test_ctx().await;
+        ctx.bootstrap_registry.mark_included("test-device").await;
+        let mut service = MessageHandler::new(ctx);
+
+        let response = service
+            .call(InboundMessage {
+                addr: peer(),
+                packet: registration_packet(0x0001),
+            })
+            .await
+            .unwrap()
+            .response
+            .expect("registration must produce a response");
+
+        assert!(response.encrypted);
+        assert_eq!(response.addr, peer());
+        let pkt = Packet::from_bytes(&response.bytes).unwrap();
+        assert_eq!(pkt.header.get_type(), MessageType::Acknowledgement);
+        assert_eq!(pkt.header.code, MessageClass::Response(Status::Created));
+
+        let location: Vec<String> = pkt
+            .get_option(CoapOption::LocationPath)
+            .map(|list| {
+                list.iter()
+                    .map(|v| String::from_utf8_lossy(v).into_owned())
+                    .collect()
+            })
+            .unwrap_or_default();
+        assert_eq!(location.first().map(String::as_str), Some("rd"));
+        assert!(location.get(1).is_some());
+    }
+
+    #[tokio::test]
+    async fn post_to_unknown_path_returns_not_found() {
+        let (ctx, _tmp, _rx) = test_ctx().await;
+        let mut service = MessageHandler::new(ctx);
+
+        let mut pkt = Packet::new();
+        pkt.header.set_type(MessageType::Confirmable);
+        pkt.header.code = MessageClass::Request(Method::Post);
+        pkt.header.message_id = 0x0002;
+        pkt.add_option(CoapOption::UriPath, b"nope".to_vec());
+
+        let response = service
+            .call(InboundMessage {
+                addr: peer(),
+                packet: pkt,
+            })
+            .await
+            .unwrap()
+            .response
+            .expect("unknown path must produce a response");
+
+        let pkt = Packet::from_bytes(&response.bytes).unwrap();
+        assert_eq!(pkt.header.code, MessageClass::Response(Status::NotFound));
+    }
+
+    #[tokio::test]
+    async fn serve_drops_unparsable_datagram_and_keeps_running() {
+        let (ctx, _tmp, _rx) = test_ctx().await;
+        ctx.bootstrap_registry.mark_included("test-device").await;
+        let server_addr = ctx.socket.local_addr().unwrap();
+        let device = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let cancel = CancellationToken::new();
+        tokio::spawn(serve(ctx, cancel.clone()));
+
+        device
+            .send_to(&[0xFF, 0xFE, 0xFD], server_addr)
+            .await
+            .unwrap();
+        device
+            .send_to(
+                &registration_packet(0x0003).to_bytes().unwrap(),
+                server_addr,
+            )
+            .await
+            .unwrap();
+
+        let mut buf = [0u8; MAX_PACKET];
+        let (len, _) = tokio::time::timeout(Duration::from_secs(5), device.recv_from(&mut buf))
+            .await
+            .expect("valid packet after garbage must still be answered")
+            .unwrap();
+        let pkt = Packet::from_bytes(&buf[..len]).unwrap();
+        assert_eq!(pkt.header.code, MessageClass::Response(Status::Created));
+        cancel.cancel();
+    }
+
+    #[tokio::test]
+    async fn spurious_ack_produces_no_response() {
+        let (ctx, _tmp, _rx) = test_ctx().await;
+        let mut service = MessageHandler::new(ctx);
+
+        let mut pkt = Packet::new();
+        pkt.header.set_type(MessageType::Acknowledgement);
+        pkt.header.code = MessageClass::Response(Status::Changed);
+        pkt.header.message_id = 0x0003;
+        pkt.set_token(vec![0xAA, 0xBB]);
+
+        let response = service
+            .call(InboundMessage {
+                addr: peer(),
+                packet: pkt,
+            })
+            .await
+            .unwrap();
+
+        assert!(response.response.is_none());
+    }
+
+    #[tokio::test]
+    async fn factory_reset_is_dispatched_only_after_registration_reply() {
+        let (ctx, _tmp, mut dispatch_rx) = test_ctx().await;
+        let mut service = MessageHandler::new(ctx);
+
+        let reply = service
+            .call(InboundMessage {
+                addr: peer(),
+                packet: registration_packet(0x0004),
+            })
+            .await
+            .unwrap();
+
+        assert!(reply.response.is_some());
+        assert!(
+            dispatch_rx.try_recv().is_err(),
+            "factory reset must not reach the device before the 2.01"
+        );
+        let follow_up = reply.take_follow_up().expect("factory reset follows reply");
+        follow_up.await;
+        assert_eq!(dispatch_rx.try_recv().unwrap().ops.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn cloned_reply_dispatches_only_once() {
+        let (ctx, _tmp, _rx) = test_ctx().await;
+        let mut service = MessageHandler::new(ctx);
+
+        let reply = service
+            .call(InboundMessage {
+                addr: peer(),
+                packet: registration_packet(0x0005),
+            })
+            .await
+            .unwrap();
+        let replayed = reply.clone();
+
+        assert!(reply.take_follow_up().is_some());
+        assert!(replayed.take_follow_up().is_none());
+    }
+
+    #[tokio::test]
+    async fn serve_sends_reply_before_dispatching_follow_up() {
+        let (mut ctx, _tmp, _rx) = test_ctx().await;
+        // A full dispatch channel blocks the follow-up, so the 2.01 only
+        // arrives if it is sent first.
+        let (dispatch_tx, mut dispatch_rx) = mpsc::channel(1);
+        dispatch_tx
+            .try_send(DispatchRequest {
+                addr: peer(),
+                ops: Vec::new(),
+            })
+            .unwrap();
+        ctx.coap_dispatch_tx = dispatch_tx;
+        let server_addr = ctx.socket.local_addr().unwrap();
+        let device = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let cancel = CancellationToken::new();
+        tokio::spawn(serve(ctx, cancel.clone()));
+
+        device
+            .send_to(
+                &registration_packet(0x0006).to_bytes().unwrap(),
+                server_addr,
+            )
+            .await
+            .unwrap();
+        let mut buf = [0u8; MAX_PACKET];
+        let (len, _) = tokio::time::timeout(Duration::from_secs(5), device.recv_from(&mut buf))
+            .await
+            .expect("2.01 must not wait for the factory reset dispatch")
+            .unwrap();
+        let pkt = Packet::from_bytes(&buf[..len]).unwrap();
+        assert_eq!(pkt.header.code, MessageClass::Response(Status::Created));
+
+        dispatch_rx.recv().await.unwrap();
+        let factory_reset = dispatch_rx.recv().await.unwrap();
+        assert_eq!(factory_reset.ops.len(), 1);
+        cancel.cancel();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn service_limits_concurrent_packets() {
+        let (ctx, _tmp, _rx) = test_ctx().await;
+        let mut service = coap_service(ctx);
+
+        let mut in_flight = Vec::new();
+        for mid in 0..MAX_CONCURRENT_PACKETS as u16 {
+            let svc = service.ready().await.unwrap();
+            in_flight.push(svc.call(InboundMessage {
+                addr: peer(),
+                packet: registration_packet(mid),
+            }));
+        }
+
+        let next = tokio::time::timeout(Duration::from_millis(10), service.ready()).await;
+        assert!(
+            next.is_err(),
+            "limit must hold back packet {MAX_CONCURRENT_PACKETS}"
+        );
+        drop(in_flight);
+        assert!(service.ready().await.is_ok());
+    }
+
+    fn bootstrap_packet(endpoint: &str, mid: u16) -> Packet {
+        let mut pkt = Packet::new();
+        pkt.header.set_type(MessageType::Confirmable);
+        pkt.header.code = MessageClass::Request(Method::Post);
+        pkt.header.message_id = mid;
+        pkt.add_option(CoapOption::UriPath, b"bs".to_vec());
+        pkt.add_option(CoapOption::UriQuery, format!("ep={endpoint}").into_bytes());
+        pkt
+    }
+
+    async fn approve(ctx: &ServerCtx, endpoint: &str) {
+        let id = ctx.bootstrap_registry.ensure_includable_id(endpoint).await;
+        ctx.bootstrap_registry.approve_inclusion(id).await;
+    }
+
+    #[tokio::test]
+    async fn approved_bootstrap_starts_write_phase_only_after_reply() {
+        let (ctx, _tmp, _rx) = test_ctx().await;
+        approve(&ctx, "bs-device").await;
+        let device = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let mut service = MessageHandler::new(ctx);
+
+        let reply = service
+            .call(InboundMessage {
+                addr: device.local_addr().unwrap(),
+                packet: bootstrap_packet("bs-device", 0x0020),
+            })
+            .await
+            .unwrap();
+
+        let response = reply.response.as_ref().expect("ACK must be in the reply");
+        assert!(!response.encrypted);
+        let ack = Packet::from_bytes(&response.bytes).unwrap();
+        assert_eq!(ack.header.code, MessageClass::Response(Status::Changed));
+        let mut buf = [0u8; MAX_PACKET];
+        let early = tokio::time::timeout(Duration::from_millis(50), device.recv_from(&mut buf));
+        assert!(
+            early.await.is_err(),
+            "nothing may reach the device before the reply"
+        );
+        assert!(
+            reply.take_follow_up().is_some(),
+            "write phase follows reply"
+        );
+    }
 }
