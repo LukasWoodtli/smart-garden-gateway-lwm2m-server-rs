@@ -1,0 +1,50 @@
+# SPDX-FileCopyrightText: GARDENA GmbH
+#
+# SPDX-License-Identifier: GPL-3.0-or-later
+
+name: Coverage
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  coverage:
+    runs-on: ubuntu-24.04
+
+    steps:
+    - name: Checkout code
+      uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      with:
+        persist-credentials: false
+
+    - name: Install Rust
+      run: |
+        rustup install stable
+        rustup default stable
+        rustup component add llvm-tools
+
+    - name: Cache Rust build
+      uses: Swatinem/rust-cache@c19371144df3bb44fab255c43d04cbc2ab54d1c4 # v2.9.1
+
+    - name: Install cargo-llvm-cov
+      env:
+        CARGO_LLVM_COV_VERSION: 0.9.1
+      run: |
+        # ~/.cargo/bin is cached, so this only compiles on a cache miss or
+        # when the pinned version changes
+        cargo llvm-cov --version 2>/dev/null | grep -qF "$CARGO_LLVM_COV_VERSION" ||
+          cargo install cargo-llvm-cov --version "$CARGO_LLVM_COV_VERSION" --locked
+
+    - name: Generate code coverage
+      # Threshold is slightly below the current ~50% line coverage;
+      # raise it as coverage improves.
+      run: cargo llvm-cov --all-features --workspace --summary-only --fail-under-lines 45
