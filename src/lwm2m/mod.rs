@@ -2,6 +2,7 @@
 //
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+pub mod block;
 pub mod bootstrap;
 pub mod client;
 pub mod ipso;

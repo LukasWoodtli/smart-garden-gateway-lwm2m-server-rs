@@ -41,7 +41,11 @@ use crate::{
     registry::DeviceRegistry,
 };
 
-use super::{content_format::SENML_CBOR, set_tclass, BlockAckMap, TC_ENCRYPTED, TC_PLAIN};
+use super::{
+    block::{block_handler_config, BlockLayer},
+    content_format::SENML_CBOR,
+    set_tclass, BlockAckMap, TC_ENCRYPTED, TC_PLAIN,
+};
 
 /// Op-ID counter for server-internal operations (factory reset etc.).
 /// Starts at 0x8000_0000 to stay well clear of IPC op IDs (which begin at 1).
@@ -197,7 +201,7 @@ type CoapFuture = <CoapService as Service<InboundMessage>>::Future;
 
 /// RFC 7252 §4.8.2 EXCHANGE_LIFETIME: how long a completed CON exchange may
 /// still see retransmissions of the same Message ID.
-const COAP_EXCHANGE_LIFETIME: Duration = Duration::from_secs(247);
+pub(crate) const COAP_EXCHANGE_LIFETIME: Duration = Duration::from_secs(247);
 
 /// RFC 7252 §4.5 response cache: replays the stored response for a
 /// retransmitted (peer, MID) instead of re-running the handler. Errors are
@@ -231,12 +235,15 @@ where
     S: Service<InboundMessage, Response = Reply, Error = ServerError> + Clone + Send + 'static,
     S::Future: Send + 'static,
 {
+    // Dedup sits above block-wise transfer, as in Wakaama: a retransmitted
+    // block gets the cached reply and never touches the reassembly state.
     let requests = ServiceBuilder::new()
         .boxed()
         .map_err(ServerError::from)
         .layer(coap_cache_layer())
         .map_err(ServerError::from)
         .layer(coap_coalesce_layer())
+        .layer(BlockLayer::new(block_handler_config()))
         .service(handler.clone());
     let others = BoxService::new(handler);
     ServiceBuilder::new()
@@ -624,6 +631,11 @@ async fn handle_bootstrap(
     // else: cert cached, awaiting user approval — event already emitted, nothing more to do.
 
     Ok(Reply::default())
+}
+
+/// Bootstrap traffic (POST /bs) is answered without MAC-layer encryption.
+pub(super) fn is_bootstrap_request(packet: &Packet) -> bool {
+    uri_path(packet).trim_start_matches('/') == BS_PATH
 }
 
 fn make_response_bytes(
@@ -1815,6 +1827,7 @@ mod tests {
 
     // Coalesce-layer tests exercise the production layer with service_fn mocks.
 
+    use coap_lite::block_handler::BlockValue;
     use std::sync::atomic::AtomicUsize;
     use tower::Layer as _;
 
@@ -2088,5 +2101,55 @@ mod tests {
         assert!(again.take_follow_up().is_none(), "write phase starts once");
         let again = again.response.expect("a lost ACK must be sent again");
         assert_eq!(first.response.unwrap().bytes, again.bytes);
+    }
+
+    async fn call(
+        svc: &mut CoapService,
+        msg: InboundMessage,
+    ) -> std::result::Result<Reply, ServerError> {
+        svc.ready().await?.call(msg).await
+    }
+
+    fn block1_post(mid: u16, num: usize, more: bool, payload: &[u8]) -> InboundMessage {
+        let mut msg = message("10.0.0.1:5683", MessageType::Confirmable, mid);
+        msg.packet.header.code = MessageClass::Request(Method::Post);
+        msg.packet.add_option(CoapOption::UriPath, b"dp".to_vec());
+        msg.packet
+            .add_option_as(CoapOption::Block1, BlockValue::new(num, more, 16).unwrap());
+        msg.packet.payload = payload.to_vec();
+        msg
+    }
+
+    #[tokio::test]
+    async fn late_duplicate_block_does_not_corrupt_next_transfer() {
+        let bodies = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let b = Arc::clone(&bodies);
+        let inner = tower::service_fn(move |msg: InboundMessage| {
+            b.lock().unwrap().push(msg.packet.payload.clone());
+            let response = encrypted_response(msg.addr, &msg.packet, Status::Changed, None);
+            async move { Ok::<_, ServerError>(Reply::from(Some(response.unwrap()))) }
+        });
+        let mut svc = coap_stack(inner);
+        let a = [[b'a'; 16], [b'b'; 16], [b'c'; 16], [b'd'; 16]];
+        for (num, chunk) in a.iter().enumerate() {
+            call(&mut svc, block1_post(num as u16 + 1, num, num < 3, chunk))
+                .await
+                .unwrap();
+        }
+        // Late retransmission of block 2 after the transfer completed.
+        call(&mut svc, block1_post(3, 2, true, &a[2]))
+            .await
+            .unwrap();
+
+        call(&mut svc, block1_post(10, 0, true, &[b'x'; 16]))
+            .await
+            .unwrap();
+        call(&mut svc, block1_post(11, 1, false, &[b'y'; 16]))
+            .await
+            .unwrap();
+
+        let bodies = bodies.lock().unwrap();
+        assert_eq!(bodies.len(), 2);
+        assert_eq!(bodies[1], [[b'x'; 16], [b'y'; 16]].concat());
     }
 }
