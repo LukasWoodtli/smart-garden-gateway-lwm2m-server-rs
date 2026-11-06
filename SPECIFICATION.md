@@ -324,6 +324,7 @@ The server uses `sd_notify` to signal systemd:
 | `--port` | `20017` | UDP port to listen on |
 | `--lb-key-file` | `/var/lib/lemonbeatd/Network_management/Network_key.json` | JSON file containing the network key (`hex` field `"network_key"`) |
 | `--ipso-directories` | (none) | Directories containing IPSO object definition XML files |
+| `--state-storage` | working directory | Folder for persisted state (`wakaama.json`, `included_devices.json`, `devices/`) |
 <!-- markdownlint-enable line-length -->
 
 Log verbosity is controlled by the `RUST_LOG` environment variable (default:
@@ -368,11 +369,6 @@ Python supported both LWM2M 1.0 (TLV) and 1.1 (SenML+CBOR). The Rust server uses
 only SenML+CBOR. Devices still register with whatever LWM2M version they
 advertise, but the server does not negotiate or enforce a format; it sends
 SenML+CBOR in bootstrap writes and expects SenML+CBOR in `/dp` payloads.
-
-### Hardcoded State Directory
-
-The state directory is hardcoded to `/var/lib/lwm2mserver` in the Rust binary.
-Python accepted a configurable path via a CLI flag.
 
 ### Hardcoded Socket Paths
 

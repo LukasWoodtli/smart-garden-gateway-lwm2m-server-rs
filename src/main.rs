@@ -70,7 +70,7 @@ async fn main() -> anyhow::Result<()> {
     let cancel = CancellationToken::new();
 
     let persistence = Arc::new(PersistenceStore::new(
-        PathBuf::from("/var/lib/lwm2mserver"),
+        cfg.state_storage.clone(),
         &cfg.server_uri,
     ));
 
