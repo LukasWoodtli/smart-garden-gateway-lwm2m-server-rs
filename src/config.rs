@@ -38,6 +38,10 @@ struct Cli {
     #[arg(long, num_args = 0.., value_name = "DIR")]
     ipso_directories: Vec<PathBuf>,
 
+    /// Folder for state storage (default: working directory)
+    #[arg(long, value_name = "DIR")]
+    state_storage: Option<PathBuf>,
+
     /// Never request MAC-layer encryption: leave the IPv6 traffic class
     /// untouched on all sent packets
     #[arg(long)]
@@ -62,6 +66,9 @@ pub struct Config {
 
     /// Never set the IPv6 traffic class on sent packets (from --no-encryption).
     pub no_encryption: bool,
+
+    /// Folder for persisted state (from --state-storage, default: working directory).
+    pub state_storage: PathBuf,
 }
 
 impl Config {
@@ -79,6 +86,7 @@ impl Config {
             network_key,
             ipso_directories: cli.ipso_directories,
             no_encryption: cli.no_encryption,
+            state_storage: cli.state_storage.unwrap_or_else(|| PathBuf::from(".")),
         })
     }
 }
