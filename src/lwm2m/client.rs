@@ -48,11 +48,14 @@ use crate::{
     registry::DeviceRegistry,
 };
 
-use super::{server::DispatchRequest, set_tclass, token_array, AckMap, TC_ENCRYPTED};
+use super::{
+    retransmit::ack_timeouts, server::DispatchRequest, set_tclass, token_array, AckMap,
+    TC_ENCRYPTED,
+};
 
-/// CoAP retransmission constants (RFC 7252 defaults).
-const ACK_TIMEOUT_MS: u64 = 2_000;
-const MAX_RETRANSMIT: u8 = 3;
+/// Retransmissions per request, as in the Python server's Wakaama build
+/// (LWM2M_COAP_DEFAULT_MAX_RETRANSMIT=2): three transmissions in total.
+const MAX_RETRANSMIT: u32 = 2;
 
 /// Upper bound for downlink exchanges open at the same time, over all
 /// devices; each device gets one at a time (RFC 7252 NSTART=1).
@@ -80,7 +83,7 @@ pub enum ClientError {
     #[error("UDP send failed: {0}")]
     Send(String),
     /// No ACK arrived within all retransmission attempts.
-    #[error("No ACK after {MAX_RETRANSMIT} attempts")]
+    #[error("No ACK after {MAX_RETRANSMIT} retransmissions")]
     Timeout,
     /// The device rejected the message with a RST.
     #[error("Message rejected by device (RST)")]
@@ -200,8 +203,7 @@ async fn transmit(
         String::new()
     };
 
-    let mut timeout_ms = ACK_TIMEOUT_MS;
-    for attempt in 1..=MAX_RETRANSMIT {
+    for (attempt, ack_timeout) in ack_timeouts(MAX_RETRANSMIT).enumerate() {
         let ack_rx = acks.expect_ack(addr, mid, token).await;
 
         set_tclass(socket, TC_ENCRYPTED);
@@ -212,7 +214,7 @@ async fn transmit(
         debug!(%addr, attempt, coap = %coap_msg, "CoAP tx");
 
         tokio::select! {
-            ack = tokio::time::timeout(Duration::from_millis(timeout_ms), ack_rx) => match ack {
+            ack = tokio::time::timeout(ack_timeout, ack_rx) => match ack {
                 Ok(Ok(ack)) if ack.header.code == MessageClass::Empty => {
                     debug!(%addr, op_id = ex.op_id, "Empty ACK, waiting for separate response");
                     return await_separate_response(response_rx).await;
@@ -224,7 +226,6 @@ async fn transmit(
                     // Timeout — remove the stale sender, then retransmit
                     // with exponential backoff.
                     acks.forget_ack(addr, mid).await;
-                    timeout_ms *= 2;
                 }
             },
             // The separate response overtook (or replaced) the empty ACK.
@@ -752,7 +753,7 @@ mod tests {
         {
             datagrams.push(buf[..len].to_vec());
         }
-        assert_eq!(datagrams.len(), MAX_RETRANSMIT as usize);
+        assert_eq!(datagrams.len(), MAX_RETRANSMIT as usize + 1);
         assert!(datagrams.windows(2).all(|w| w[0] == w[1]));
     }
 

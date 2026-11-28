@@ -7,6 +7,7 @@ pub mod block;
 pub mod bootstrap;
 pub mod client;
 pub mod ipso;
+pub mod retransmit;
 pub mod server;
 
 use std::{net::SocketAddr, sync::Arc};
