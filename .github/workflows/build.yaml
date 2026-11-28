@@ -11,6 +11,8 @@ on:
 
 env:
   CARGO_TERM_COLOR: always
+  COMPONENT_TESTS_REPO: LukasWoodtli/smart-garden-gateway-lwm2m-server-component-tests
+  COMPONENT_TESTS_REF: ee64836e9854f11cfa75e964b1e7a81465df73d9
 
 concurrency:
   group: build-${{ github.workflow }}-${{ github.ref }}
@@ -56,6 +58,71 @@ jobs:
 
       - name: Check Rust format
         run: cargo fmt --all -- --check
+
+  component-tests:
+    name: Component Tests
+    runs-on: ubuntu-26.04
+    steps:
+      - name: Check out repo
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          path: server
+
+      - name: Check out component tests
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          repository: ${{ env.COMPONENT_TESTS_REPO }}
+          ref: ${{ env.COMPONENT_TESTS_REF }}
+          path: component-tests
+
+      - name: Set up Rust
+        uses: actions-rust-lang/setup-rust-toolchain@ecabd13d1c56bd1345c230e542e9144811ad706f # v2.0.0
+        with:
+          toolchain: "1.94"
+          override: true
+
+      - name: Cache Rust build
+        uses: Swatinem/rust-cache@c19371144df3bb44fab255c43d04cbc2ab54d1c4 # v2.9.1
+        with:
+          workspaces: server
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@c771a70e6277c0a99b617c7a806ffedaca235ff9 # v9.0.0
+
+      - name: Run component tests
+        working-directory: component-tests
+        run: uv run pytest --server rust --rust-server-path="$GITHUB_WORKSPACE/server"
+
+  component-tests-ref:
+    name: Check Component Tests Version
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-26.04
+    permissions:
+      pull-requests: write # Required to post a review comment.
+    steps:
+      - name: Comment if a newer component tests commit exists
+        continue-on-error: true # Never fail the build for an outdated pin.
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        run: |
+          latest=$(git ls-remote "https://github.com/$COMPONENT_TESTS_REPO" refs/heads/main | cut -f1)
+          if [ "$latest" = "$COMPONENT_TESTS_REF" ]; then
+            echo "COMPONENT_TESTS_REF is up to date."
+            exit 0
+          fi
+          echo "::warning::COMPONENT_TESTS_REF is $COMPONENT_TESTS_REF, but main of $COMPONENT_TESTS_REPO is $latest."
+
+          marker="<!-- component-tests-ref-check -->"
+          if gh api --paginate "repos/$GITHUB_REPOSITORY/pulls/$PR_NUMBER/reviews" --jq '.[].body' | grep -qF "$marker"; then
+            echo "Review comment already posted."
+            exit 0
+          fi
+          body=$(printf '%s\nA newer commit of the component tests is available.\n\nPinned: `%s`\nLatest on main: `%s`\n\nConsider updating `COMPONENT_TESTS_REF` in `.github/workflows/build.yaml`.' \
+            "$marker" "$COMPONENT_TESTS_REF" "$latest")
+          gh pr review "$PR_NUMBER" --repo "$GITHUB_REPOSITORY" --comment --body "$body"
 
   lint:
     name: Lint
