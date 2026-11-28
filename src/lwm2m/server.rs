@@ -363,6 +363,7 @@ pub async fn run(
 async fn serve(ctx: ServerCtx, cancel: CancellationToken) -> Result<()> {
     let socket = ctx.socket.clone();
     let registry = ctx.registry.clone();
+    let acks = ctx.client_acks.clone();
     let mut service = coap_service(ctx);
 
     let mut buf = vec![0u8; MAX_PACKET];
@@ -381,7 +382,7 @@ async fn serve(ctx: ServerCtx, cancel: CancellationToken) -> Result<()> {
                 }
             }
             Some(joined) = tasks.join_next(), if !tasks.is_empty() => {
-                finish_packet(joined, &socket).await;
+                finish_packet(joined, &socket, &acks).await;
             }
         }
     }
@@ -442,6 +443,26 @@ fn recv_error_backoff(kind: std::io::ErrorKind) -> Option<Duration> {
     }
 }
 
+/// A NON response is a new message (RFC 7252 §5.2.3), so it gets a Message
+/// ID from our own MID space, shared with downlink requests. A cached reply
+/// replayed for a retransmitted NON request gets a fresh MID as well.
+fn with_own_mid_if_non(response: &OutboundMessage, acks: &AckMap) -> OutboundMessage {
+    let Ok(mut packet) = Packet::from_bytes(&response.bytes) else {
+        return response.clone();
+    };
+    if packet.header.get_type() != MessageType::NonConfirmable {
+        return response.clone();
+    }
+    packet.header.message_id = acks.next_mid();
+    match packet.to_bytes() {
+        Ok(bytes) => OutboundMessage {
+            bytes,
+            ..response.clone()
+        },
+        Err(_) => response.clone(),
+    }
+}
+
 /// RFC 7252 §4.2: a CON with a message format error is rejected with RST.
 /// Only the 4-byte header is needed to address it.
 async fn reject_malformed_con(
@@ -486,6 +507,7 @@ fn reset_bytes(mid: u16) -> Vec<u8> {
 async fn finish_packet(
     joined: std::result::Result<std::result::Result<Reply, ServerError>, JoinError>,
     socket: &UdpSocket,
+    acks: &AckMap,
 ) {
     let reply = match joined {
         Ok(Ok(reply)) => reply,
@@ -493,7 +515,8 @@ async fn finish_packet(
         Err(e) => return error!("CoAP handler task failed: {e}"),
     };
     if let Some(response) = &reply.response {
-        if let Err(e) = send_response(socket, response).await {
+        let response = with_own_mid_if_non(response, acks);
+        if let Err(e) = send_response(socket, &response).await {
             warn!(addr = %response.addr, "Error sending CoAP response: {e}");
         }
     }
@@ -1587,9 +1610,15 @@ fn build_post_bs(mid: u16, token: &[u8]) -> Result<Vec<u8>> {
 
 // ── Helpers ──────────────────────────────────────────────────────────────────
 
+/// A piggybacked ACK for a CON request; a NON request gets a NON response,
+/// which gets its own Message ID when it is sent.
 fn make_response(request: &Packet, status: Status) -> Packet {
     let mut response = Packet::new();
-    response.header.set_type(MessageType::Acknowledgement);
+    let response_type = match request.header.get_type() {
+        MessageType::NonConfirmable => MessageType::NonConfirmable,
+        _ => MessageType::Acknowledgement,
+    };
+    response.header.set_type(response_type);
     response.header.code = MessageClass::Response(status);
     response.header.message_id = request.header.message_id;
     response.set_token(request.get_token().to_vec());
@@ -1869,6 +1898,38 @@ mod tests {
             recv_error_backoff(ErrorKind::Other),
             Some(RECV_ERROR_BACKOFF)
         );
+    }
+
+    #[tokio::test]
+    async fn non_request_gets_non_response_with_own_message_id() {
+        let (ctx, _tmp, _rx) = test_ctx().await;
+        ctx.bootstrap_registry.mark_included("test-device").await;
+        let server_addr = ctx.socket.local_addr().unwrap();
+        let device = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let cancel = CancellationToken::new();
+        tokio::spawn(serve(ctx, cancel.clone()));
+
+        let mut request = registration_packet(0x0070);
+        request.header.set_type(MessageType::NonConfirmable);
+        device
+            .send_to(&request.to_bytes().unwrap(), server_addr)
+            .await
+            .unwrap();
+
+        let mut buf = [0u8; MAX_PACKET];
+        let (len, _) = tokio::time::timeout(Duration::from_secs(5), device.recv_from(&mut buf))
+            .await
+            .expect("NON request must be answered")
+            .unwrap();
+        let response = Packet::from_bytes(&buf[..len]).unwrap();
+        assert_eq!(response.header.get_type(), MessageType::NonConfirmable);
+        assert_eq!(
+            response.header.code,
+            MessageClass::Response(Status::Created)
+        );
+        // A NON response is a new message from our MID space (RFC 7252 §5.2.3).
+        assert_ne!(response.header.message_id, 0x0070);
+        cancel.cancel();
     }
 
     #[tokio::test]
