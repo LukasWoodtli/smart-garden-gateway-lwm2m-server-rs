@@ -265,6 +265,10 @@ where
     S: Service<InboundMessage, Response = Reply, Error = ServerError> + Clone + Send + 'static,
     S::Future: Send + 'static,
 {
+    let handler = HandlerTimeout {
+        inner: handler,
+        limit: HANDLER_TIMEOUT,
+    };
     // Dedup sits above block-wise transfer, as in Wakaama: a retransmitted
     // block gets the cached reply and never touches the reassembly state.
     let requests = ServiceBuilder::new()
@@ -280,6 +284,50 @@ where
         .boxed()
         .concurrency_limit(MAX_CONCURRENT_PACKETS)
         .service(Steer::new(vec![requests, others], route_by_type))
+}
+
+/// Upper bound for handling one message. Handlers finish in milliseconds;
+/// this only frees the concurrency slot of a handler that got stuck.
+const HANDLER_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Bounds the handler's run time, so a stuck handler cannot hold a
+/// concurrency slot (and its coalesced duplicates) forever. A timed-out
+/// request is answered with 5.00.
+#[derive(Clone)]
+struct HandlerTimeout<S> {
+    inner: S,
+    limit: Duration,
+}
+
+impl<S> Service<InboundMessage> for HandlerTimeout<S>
+where
+    S: Service<InboundMessage, Response = Reply, Error = ServerError>,
+    S::Future: Send + 'static,
+{
+    type Response = Reply;
+    type Error = ServerError;
+    type Future =
+        Pin<Box<dyn Future<Output = std::result::Result<Self::Response, Self::Error>> + Send>>;
+
+    fn poll_ready(&mut self, cx: &mut Context<'_>) -> Poll<std::result::Result<(), Self::Error>> {
+        self.inner.poll_ready(cx)
+    }
+
+    fn call(&mut self, msg: InboundMessage) -> Self::Future {
+        let (addr, request) = (msg.addr, msg.packet.clone());
+        let handling = self.inner.call(msg);
+        let limit = self.limit;
+        Box::pin(async move {
+            match tokio::time::timeout(limit, handling).await {
+                Ok(result) => result,
+                Err(_) => {
+                    warn!(%addr, "CoAP handler timed out");
+                    internal_error_reply(&request, addr)
+                        .ok_or_else(|| ServerError::Handler("handler timed out".into()))
+                }
+            }
+        })
+    }
 }
 
 const REQUEST_STACK: usize = 0;
@@ -2528,5 +2576,32 @@ mod tests {
         let rst = Packet::from_bytes(&reply.response.unwrap().bytes).unwrap();
         assert_eq!(rst.header.get_type(), MessageType::Reset);
         assert_eq!(rst.header.message_id, 0x0077);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn stuck_handler_times_out_with_internal_server_error() {
+        let inner = tower::service_fn(|_msg: InboundMessage| async {
+            std::future::pending::<()>().await;
+            Ok::<Reply, ServerError>(Reply::default())
+        });
+        let mut svc = coap_stack(inner);
+        let mut request = registration_packet(0x0060);
+        request.header.message_id = 0x0060;
+
+        let reply = call(
+            &mut svc,
+            InboundMessage {
+                addr: peer(),
+                packet: request,
+            },
+        )
+        .await
+        .unwrap();
+
+        let pkt = Packet::from_bytes(&reply.response.unwrap().bytes).unwrap();
+        assert_eq!(
+            pkt.header.code,
+            MessageClass::Response(Status::InternalServerError)
+        );
     }
 }
