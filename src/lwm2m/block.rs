@@ -17,7 +17,9 @@
 //! inner service.
 
 use std::{
+    collections::hash_map::DefaultHasher,
     future::Future,
+    hash::{Hash, Hasher},
     net::SocketAddr,
     pin::Pin,
     sync::{Arc, Mutex, MutexGuard, PoisonError},
@@ -258,6 +260,23 @@ where
     }
 }
 
+/// Responses from this size on may be split into Block2 chunks.
+const ETAG_MIN_PAYLOAD: usize = 512;
+
+/// RFC 7959 §2.4: Block2 chunks carry an ETag, so the device can tell
+/// whether all of them belong to the same version. Set before the block
+/// handler caches the response, so every chunk carries it.
+fn add_etag_if_large(response: &mut Packet) {
+    if response.payload.len() < ETAG_MIN_PAYLOAD || response.get_option(CoapOption::ETag).is_some()
+    {
+        return;
+    }
+    let mut hasher = DefaultHasher::new();
+    response.payload.hash(&mut hasher);
+    let etag = hasher.finish().to_be_bytes()[..4].to_vec();
+    response.add_option(CoapOption::ETag, etag);
+}
+
 /// Locks shared block state (block handler or uploads). A panic in one
 /// request must not stop block-wise transfers for good, so a poisoned lock
 /// is used anyway: the state is per peer and expires on its own.
@@ -280,6 +299,7 @@ fn finish_response(
         return resp_msg;
     };
     r.message = resp_packet;
+    add_etag_if_large(&mut r.message);
 
     {
         let mut h = lock(block_handler);
@@ -753,5 +773,34 @@ mod tests {
 
         assert_eq!(received, body);
         assert_eq!(*calls.lock().unwrap(), 1, "follow-ups served from cache");
+    }
+
+    #[tokio::test]
+    async fn large_response_blocks_carry_one_etag() {
+        let inner = LargeContentService {
+            // Above the block size, below coap-lite's 1280-byte packet limit.
+            body: vec![7u8; 1200],
+            calls: Arc::new(Mutex::new(0)),
+        };
+        let mut svc = BlockService::new(inner, block_handler_config());
+
+        let first = svc
+            .call(make_get(None, 70))
+            .await
+            .unwrap()
+            .response
+            .unwrap();
+        let (block, _) = block2_of(&first);
+        let next = BlockValue::new(1, false, block.size()).unwrap();
+        let second = svc.call(make_get(Some(next), 71)).await.unwrap();
+
+        let etag = |resp: &OutboundMessage| {
+            Packet::from_bytes(&resp.bytes)
+                .unwrap()
+                .get_option(CoapOption::ETag)
+                .cloned()
+        };
+        assert!(etag(&first).is_some(), "Block2 response needs an ETag");
+        assert_eq!(etag(&first), etag(&second.response.unwrap()));
     }
 }
