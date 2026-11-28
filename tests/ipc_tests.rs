@@ -212,6 +212,36 @@ async fn ipc_read_resource_returns_payload_and_metadata() {
 }
 
 #[tokio::test]
+async fn ipc_read_publishes_overwrite_event_and_stores_state() {
+    let gw = common::TestGateway::start().await;
+    let device = register_device(&gw).await;
+    let mut events = gw.event_sender.subscribe();
+    let senml = senml_string("/32765/0/1", "hello");
+    let answer = answer_next_request(device, gw.coap_addr, Status::Content, Some(senml));
+
+    let resp = ipc_request(&gw, device_read("testing/0/string_single")).await;
+
+    answer.await.unwrap();
+    let line = tokio::time::timeout(Duration::from_secs(1), events.recv())
+        .await
+        .expect("no event")
+        .unwrap();
+    let event: serde_json::Value = serde_json::from_str(&line).unwrap();
+    assert_eq!(event[0]["op"], "overwrite");
+    assert_eq!(
+        event[0]["entity"],
+        json!({"device": SGTIN, "path": "testing/0/string_single"})
+    );
+    assert_eq!(event[0]["payload"], resp["payload"]);
+    assert_eq!(event[0]["metadata"]["source"], "lwm2mserver");
+    let (state, _) = gw.registry.device_state_by_endpoint(SGTIN).await.unwrap();
+    assert_eq!(state["testing"]["0"]["string_single"]["vs"], "hello");
+    assert_eq!(state["testing"]["_urn"], URN);
+
+    gw.stop().await;
+}
+
+#[tokio::test]
 async fn ipc_read_empty_content_has_no_payload() {
     let gw = common::TestGateway::start().await;
     let device = register_device(&gw).await;

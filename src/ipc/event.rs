@@ -81,6 +81,18 @@ impl EventSender {
         self.broadcast(msg);
     }
 
+    /// Emit an `overwrite` event with the payload of a successful device read.
+    pub fn send_overwrite(&self, endpoint: &str, path: &str, payload: serde_json::Value) {
+        let seq = self.seq.fetch_add(1, Ordering::Relaxed);
+        let msg = serde_json::json!([{
+            "op": "overwrite",
+            "entity": {"device": endpoint, "path": path},
+            "payload": payload,
+            "metadata": {"source": "lwm2mserver", "sequence": seq}
+        }]);
+        self.broadcast(msg);
+    }
+
     /// Emit a `connection_status` event for a registered device.
     pub fn send_connection_status(&self, endpoint: &str, online: bool) {
         let ts = unix_ts();
