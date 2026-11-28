@@ -63,7 +63,8 @@ impl TestGateway {
         let dispatch_tx_test = dispatch_tx.clone();
         let cancel = CancellationToken::new();
         let client_acks = lwm2m::new_ack_map();
-        let ipso = Arc::new(RwLock::new(Arc::new(IpsoModel::default())));
+        let ipso_dir = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/ipso");
+        let ipso = Arc::new(RwLock::new(Arc::new(IpsoModel::load_dirs(&[ipso_dir]))));
 
         let persistence = Arc::new(PersistenceStore::new(
             tmp.path().join("persist"),
