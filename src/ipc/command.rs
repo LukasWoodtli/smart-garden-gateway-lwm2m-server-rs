@@ -35,14 +35,14 @@ use crate::{
 
 pub const DEFAULT_SOCKET_PATH: &str = "/tmp/lwm2mserver-command.ipc";
 
-static NEXT_OP_ID: AtomicU32 = AtomicU32::new(1);
+pub(super) static NEXT_OP_ID: AtomicU32 = AtomicU32::new(1);
 
 #[derive(Clone)]
-struct IpcCtx {
+pub(super) struct IpcCtx {
     bootstrap_registry: BootstrapRegistry,
-    registry: DeviceRegistry,
-    ipso: SharedIpso,
-    dispatch_tx: mpsc::Sender<DispatchRequest>,
+    pub(super) registry: DeviceRegistry,
+    pub(super) ipso: SharedIpso,
+    pub(super) dispatch_tx: mpsc::Sender<DispatchRequest>,
     persistence: Arc<PersistenceStore>,
     event_sender: EventSender,
     fota_lock: Arc<tokio::sync::Mutex<()>>,
@@ -131,6 +131,14 @@ async fn handle_request(req: &serde_json::Value, ctx: &IpcCtx) -> serde_json::Va
     let path = req["entity"]["path"].as_str().unwrap_or("");
 
     match op {
+        "read" if req["entity"].get("device").is_some() => {
+            let device = req["entity"]["device"].as_str().unwrap_or("");
+            match req["entity"].get("path") {
+                Some(_) => super::read::handle_device_read(device, path, ctx).await,
+                None => super::read::error_message("Must specify path in entity"),
+            }
+        }
+
         "read" => match path {
             "devices" => {
                 let included = ctx.bootstrap_registry.included_list().await;
@@ -697,13 +705,14 @@ fn encode_write_payload(payload: &serde_json::Value) -> Option<(Vec<u8>, u16)> {
     None
 }
 
-fn coap_status_name(class: u8, detail: u8) -> &'static str {
+pub(super) fn coap_status_name(class: u8, detail: u8) -> &'static str {
     match (class, detail) {
         (2, 1) => "CREATED",
         (2, 2) => "DELETED",
         (2, 3) => "VALID",
         (2, 4) => "CHANGED",
         (2, 5) => "CONTENT",
+        (2, 31) => "CONTINUE",
         (4, 0) => "BAD_REQUEST",
         (4, 1) => "UNAUTHORIZED",
         (4, 2) => "BAD_OPTION",
@@ -711,8 +720,9 @@ fn coap_status_name(class: u8, detail: u8) -> &'static str {
         (4, 4) => "NOT_FOUND",
         (4, 5) => "METHOD_NOT_ALLOWED",
         (4, 6) => "NOT_ACCEPTABLE",
+        (4, 8) => "REQ_ENTITY_INCOMPLETE",
         (4, 12) => "PRECONDITION_FAILED",
-        (4, 13) => "REQUEST_ENTITY_TOO_LARGE",
+        (4, 13) => "ENTITY_TOO_LARGE",
         (4, 15) => "UNSUPPORTED_CONTENT_FORMAT",
         (5, 0) => "INTERNAL_SERVER_ERROR",
         (5, 1) => "NOT_IMPLEMENTED",
@@ -721,5 +731,17 @@ fn coap_status_name(class: u8, detail: u8) -> &'static str {
         (5, 4) => "GATEWAY_TIMEOUT",
         (5, 5) => "PROXYING_NOT_SUPPORTED",
         _ => "UNKNOWN",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn coap_status_names_match_python() {
+        assert_eq!(coap_status_name(2, 31), "CONTINUE");
+        assert_eq!(coap_status_name(4, 8), "REQ_ENTITY_INCOMPLETE");
+        assert_eq!(coap_status_name(4, 13), "ENTITY_TOO_LARGE");
     }
 }

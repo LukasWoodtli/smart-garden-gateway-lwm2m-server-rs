@@ -54,6 +54,7 @@ pub(super) fn response_type_to_class_detail(status: coap_lite::ResponseType) -> 
         NotFound => (4, 4),
         MethodNotAllowed => (4, 5),
         NotAcceptable => (4, 6),
+        RequestEntityIncomplete => (4, 8),
         PreconditionFailed => (4, 12),
         RequestEntityTooLarge => (4, 13),
         UnsupportedContentFormat => (4, 15),
