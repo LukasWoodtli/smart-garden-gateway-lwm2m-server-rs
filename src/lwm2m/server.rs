@@ -515,8 +515,7 @@ async fn handle_packet(packet: Packet, addr: SocketAddr, ctx: &ServerCtx) -> Res
                 warn!(%addr, "Bootstrap write op reset by device");
             } else {
                 // Drop the sender — the client service stack reports Reset.
-                let key = (addr, packet.header.message_id);
-                ctx.client_acks.lock().await.remove(&key);
+                ctx.client_acks.reset(addr, packet.header.message_id).await;
             }
         }
     }
@@ -959,13 +958,7 @@ async fn handle_ack(
     // Route the ACK to the client exchange awaiting it (normal ops and
     // block-write blocks alike). Spurious, duplicate or foreign ACKs find no
     // matching entry and are ignored.
-    let key = (addr, packet.header.message_id);
-    let mut acks = client_acks.lock().await;
-    if acks.get(&key).is_some_and(|pending| pending.token == token) {
-        if let Some(pending) = acks.remove(&key) {
-            let _ = pending.tx.send(packet);
-        }
-    }
+    client_acks.complete_ack(addr, packet).await;
     Ok(())
 }
 
@@ -1921,7 +1914,6 @@ mod tests {
 
     // Coalesce-layer tests exercise the production layer with service_fn mocks.
 
-    use crate::lwm2m::PendingAck;
     use coap_lite::block_handler::BlockValue;
     use std::sync::atomic::AtomicUsize;
     use tower::Layer as _;
@@ -2335,12 +2327,10 @@ mod tests {
     }
 
     async fn awaiting_exchange(ctx: &ServerCtx) -> oneshot::Receiver<Packet> {
-        let (tx, rx) = oneshot::channel();
         let token = token_array(&EXCHANGE_TOKEN);
-        let pending = PendingAck { token, tx };
-        let key = (peer(), EXCHANGE_MID);
-        ctx.client_acks.lock().await.insert(key, pending);
-        rx
+        ctx.client_acks
+            .expect_ack(peer(), EXCHANGE_MID, token)
+            .await
     }
 
     async fn deliver(service: &mut MessageHandler, addr: SocketAddr, packet: Packet) {

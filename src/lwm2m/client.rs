@@ -47,7 +47,7 @@ use crate::{
     registry::DeviceRegistry,
 };
 
-use super::{server::DispatchRequest, set_tclass, token_array, AckMap, PendingAck, TC_ENCRYPTED};
+use super::{server::DispatchRequest, set_tclass, token_array, AckMap, TC_ENCRYPTED};
 
 /// CoAP retransmission constants (RFC 7252 defaults).
 const ACK_TIMEOUT_MS: u64 = 2_000;
@@ -152,11 +152,11 @@ impl Service<Exchange> for ExchangeService {
 
     fn call(&mut self, mut ex: Exchange) -> Self::Future {
         let socket = Arc::clone(&self.socket);
-        let acks = Arc::clone(&self.acks);
+        let acks = self.acks.clone();
         ex.packet.header.message_id = self.next_mid();
 
         Box::pin(async move {
-            let key = (ex.addr, ex.packet.header.message_id);
+            let (addr, mid) = (ex.addr, ex.packet.header.message_id);
             let token = token_array(ex.packet.get_token());
             let bytes = ex
                 .packet
@@ -170,12 +170,11 @@ impl Service<Exchange> for ExchangeService {
 
             let mut timeout_ms = ACK_TIMEOUT_MS;
             for attempt in 1..=MAX_RETRANSMIT {
-                let (tx, rx) = oneshot::channel::<Packet>();
-                acks.lock().await.insert(key, PendingAck { token, tx });
+                let rx = acks.expect_ack(addr, mid, token).await;
 
                 set_tclass(&socket, TC_ENCRYPTED);
                 if let Err(e) = socket.send_to(&bytes, ex.addr).await {
-                    acks.lock().await.remove(&key);
+                    acks.forget_ack(addr, mid).await;
                     return Err(ClientError::Send(e.to_string()));
                 }
                 debug!(addr = %ex.addr, attempt, coap = %coap_msg, "CoAP tx");
@@ -187,7 +186,7 @@ impl Service<Exchange> for ExchangeService {
                     Err(_) => {
                         // Timeout — remove the stale sender, then retransmit
                         // with exponential backoff.
-                        acks.lock().await.remove(&key);
+                        acks.forget_ack(addr, mid).await;
                         timeout_ms *= 2;
                     }
                 }
@@ -507,7 +506,7 @@ mod tests {
         let socket = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
         let peer = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let acks = new_ack_map();
-        (ExchangeService::new(socket, Arc::clone(&acks)), acks, peer)
+        (ExchangeService::new(socket, acks.clone()), acks, peer)
     }
 
     /// Responder standing in for the server receive loop: waits until the
@@ -516,18 +515,21 @@ mod tests {
     fn respond_via_ack_map(acks: AckMap, peer: SocketAddr, status: Option<Status>) {
         tokio::spawn(async move {
             loop {
-                let mut map = acks.lock().await;
-                let key = map.keys().find(|(addr, _)| *addr == peer).copied();
-                if let Some(pending) = key.and_then(|key| map.remove(&key)) {
-                    if let Some(status) = status {
-                        let mut ack = Packet::new();
-                        ack.header.set_type(MessageType::Acknowledgement);
-                        ack.header.code = MessageClass::Response(status);
-                        ack.header.message_id = key.unwrap().1;
-                        ack.set_token(TOKEN.to_vec());
-                        let _ = pending.tx.send(ack);
+                if let Some(&mid) = acks.waiting_mids(peer).await.first() {
+                    match status {
+                        Some(status) => {
+                            let mut ack = Packet::new();
+                            ack.header.set_type(MessageType::Acknowledgement);
+                            ack.header.code = MessageClass::Response(status);
+                            ack.header.message_id = mid;
+                            ack.set_token(TOKEN.to_vec());
+                            acks.complete_ack(peer, ack).await;
+                        }
+                        // The exchange must report Reset.
+                        None => {
+                            acks.reset(peer, mid).await;
+                        }
                     }
-                    // None: drop tx — the exchange must report Reset.
                     return;
                 }
                 tokio::time::sleep(Duration::from_millis(1)).await;
@@ -602,7 +604,7 @@ mod tests {
             .call(exchange(put_packet(b"x"), addr))
             .await;
         assert!(matches!(result, Err(ClientError::Timeout)));
-        assert!(acks.lock().await.is_empty(), "stale sender must be removed");
+        assert!(acks.is_empty().await, "stale sender must be removed");
 
         // Drain with real time: paused time plus socket IO races the timeout.
         tokio::time::resume();

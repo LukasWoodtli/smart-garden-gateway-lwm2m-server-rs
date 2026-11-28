@@ -2,19 +2,17 @@
 //
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+pub mod ack_map;
 pub mod block;
 pub mod bootstrap;
 pub mod client;
 pub mod ipso;
 pub mod server;
 
-use std::{collections::HashMap, net::SocketAddr, sync::Arc};
+use std::{net::SocketAddr, sync::Arc};
 
 use coap_lite::{CoapOption, MessageClass, MessageType, Packet, RequestType as Method};
-use tokio::{
-    net::UdpSocket,
-    sync::{oneshot, Mutex},
-};
+use tokio::net::UdpSocket;
 use tracing::info;
 
 use crate::{
@@ -22,23 +20,10 @@ use crate::{
     model::{LwM2mError, ResourceValue},
 };
 
-/// Map from (device address, Message ID) to the exchange awaiting the
-/// device's ACK or RST. The server's receive loop routes device ACKs to the
-/// client service stack through this map; dropping a sender (RST received)
-/// fails the exchange. Matching on Message ID keeps a late duplicate ACK of
-/// an earlier block from completing the current one; the address keeps
-/// another peer from completing an exchange.
-pub type AckMap = Arc<Mutex<HashMap<(SocketAddr, u16), PendingAck>>>;
-
-/// An exchange waiting for its ACK. A piggybacked response must also carry
-/// the request token (RFC 7252 §5.3.2).
-pub struct PendingAck {
-    pub token: [u8; 8],
-    pub tx: oneshot::Sender<Packet>,
-}
+pub use ack_map::AckMap;
 
 pub fn new_ack_map() -> AckMap {
-    Arc::new(Mutex::new(HashMap::new()))
+    AckMap::default()
 }
 
 /// Copy a CoAP token (≤ 8 bytes on the wire) into the fixed-size key used by
