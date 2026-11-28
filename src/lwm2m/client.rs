@@ -70,6 +70,10 @@ const SEPARATE_RESPONSE_TIMEOUT: Duration = Duration::from_secs(22);
 /// The device may negotiate down to a smaller SZX in its Continue responses.
 const BLOCK_SZX: u8 = 5;
 
+/// Extra exchanges for one block whose exchange timed out, before the whole
+/// block-wise write fails. Lets a long FOTA transfer survive a short outage.
+const BLOCK_RESUME_ATTEMPTS: u32 = 2;
+
 /// Minimum payload length that triggers block-wise transfer.
 pub const BLOCK_THRESHOLD: usize = 1 << (BLOCK_SZX + 4); // 512
 
@@ -307,16 +311,7 @@ where
                 packet.payload = payload[offset..end].to_vec();
                 debug!(%addr, op_id, block_num, more, bytes = end - offset, "Block1 PUT");
 
-                let ack = inner
-                    .ready()
-                    .await?
-                    .call(Exchange {
-                        addr,
-                        packet,
-                        op_id,
-                        first_ack_tx: None,
-                    })
-                    .await?;
+                let ack = send_block(&mut inner, addr, op_id, packet).await?;
 
                 match ack.header.code {
                     MessageClass::Response(Status::Continue) => {
@@ -358,6 +353,35 @@ where
                 }
             }
         })
+    }
+}
+
+/// Sends one block. A block whose exchange timed out is sent again (with a
+/// new Message ID) up to [`BLOCK_RESUME_ATTEMPTS`] times.
+async fn send_block<S>(
+    inner: &mut S,
+    addr: SocketAddr,
+    op_id: u32,
+    packet: Packet,
+) -> std::result::Result<Packet, ClientError>
+where
+    S: Service<Exchange, Response = Packet, Error = ClientError>,
+{
+    let mut resumes = 0;
+    loop {
+        let exchange = Exchange {
+            addr,
+            packet: packet.clone(),
+            op_id,
+            first_ack_tx: None,
+        };
+        match inner.ready().await?.call(exchange).await {
+            Err(ClientError::Timeout) if resumes < BLOCK_RESUME_ATTEMPTS => {
+                resumes += 1;
+                warn!(%addr, op_id, resumes, "Block write: block timed out, sending it again");
+            }
+            result => return result,
+        }
     }
 }
 
@@ -769,6 +793,8 @@ mod tests {
         final_status: Status,
         /// Answer every block — including the final one — with 2.31 Continue.
         always_continue: bool,
+        /// Indices of calls that get no answer (exchange timeout).
+        lost_calls: Vec<usize>,
     }
 
     impl MockDevice {
@@ -778,6 +804,7 @@ mod tests {
                 negotiate: None,
                 final_status,
                 always_continue: false,
+                lost_calls: Vec::new(),
             }
         }
     }
@@ -796,7 +823,14 @@ mod tests {
         }
 
         fn call(&mut self, ex: Exchange) -> Self::Future {
-            self.calls.lock().unwrap().push(ex.packet.clone());
+            let index = {
+                let mut calls = self.calls.lock().unwrap();
+                calls.push(ex.packet.clone());
+                calls.len() - 1
+            };
+            if self.lost_calls.contains(&index) {
+                return Box::pin(std::future::ready(Err(ClientError::Timeout)));
+            }
             let block1 = ex
                 .packet
                 .get_first_option_as::<BlockValue>(CoapOption::Block1)
@@ -919,6 +953,52 @@ mod tests {
 
         let reassembled: Vec<u8> = calls.iter().flat_map(|p| p.payload.clone()).collect();
         assert_eq!(reassembled, payload);
+    }
+
+    #[tokio::test]
+    async fn block_write_resumes_after_block_timeout() {
+        let mut mock = MockDevice::new(Status::Changed);
+        mock.lost_calls = vec![1];
+        let calls = Arc::clone(&mock.calls);
+        let mut svc = BlockWriteLayer.layer(mock);
+
+        let ack = svc
+            .ready()
+            .await
+            .unwrap()
+            .call(exchange(put_packet(&vec![7u8; 1200]), any_peer()))
+            .await
+            .unwrap();
+
+        assert_eq!(ack.header.code, MessageClass::Response(Status::Changed));
+        let nums: Vec<u32> = calls
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|p| block1_of(p).unwrap().num as u32)
+            .collect();
+        assert_eq!(nums, [0, 1, 1, 2], "block 1 is sent again");
+    }
+
+    #[tokio::test]
+    async fn block_write_fails_after_repeated_block_timeouts() {
+        let mut mock = MockDevice::new(Status::Changed);
+        mock.lost_calls = (1..=BLOCK_RESUME_ATTEMPTS as usize + 1).collect();
+        let calls = Arc::clone(&mock.calls);
+        let mut svc = BlockWriteLayer.layer(mock);
+
+        let result = svc
+            .ready()
+            .await
+            .unwrap()
+            .call(exchange(put_packet(&vec![7u8; 1200]), any_peer()))
+            .await;
+
+        assert!(matches!(result, Err(ClientError::Timeout)));
+        assert_eq!(
+            calls.lock().unwrap().len(),
+            BLOCK_RESUME_ATTEMPTS as usize + 2
+        );
     }
 
     #[tokio::test]
