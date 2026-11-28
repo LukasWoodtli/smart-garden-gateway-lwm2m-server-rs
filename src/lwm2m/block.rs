@@ -16,7 +16,7 @@ use std::{
     future::Future,
     net::SocketAddr,
     pin::Pin,
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, MutexGuard, PoisonError},
     task::{Context, Poll},
 };
 
@@ -96,7 +96,7 @@ where
         // false → pass on; a final Block1 block has been replaced with the
         // reassembled body and the Block1 ack pre-set in request.response.
         let handled = {
-            let mut h = block_handler.lock().expect("BlockHandler mutex poisoned");
+            let mut h = lock(&block_handler);
             h.intercept_request(&mut request)
                 .unwrap_or_else(|e| request.apply_from_error(e))
         };
@@ -138,6 +138,15 @@ where
     }
 }
 
+/// Locks the shared block handler. A panic in one request must not stop
+/// block-wise transfers for good, so a poisoned lock is used anyway: the
+/// handler's state is per peer and expires on its own.
+fn lock(
+    block_handler: &Mutex<BlockHandler<SocketAddr>>,
+) -> MutexGuard<'_, BlockHandler<SocketAddr>> {
+    block_handler.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
 /// Lets the block handler cache and fragment an oversized response (Block2),
 /// then re-attaches the Block1 ack.
 fn finish_response(
@@ -155,7 +164,7 @@ fn finish_response(
     r.message = resp_packet;
 
     {
-        let mut h = block_handler.lock().expect("BlockHandler mutex poisoned");
+        let mut h = lock(block_handler);
         if let Err(e) = h.intercept_response(&mut request) {
             error!("BlockHandler intercept_response error: {e:?}");
         }
@@ -472,5 +481,26 @@ mod tests {
         svc.call(msg).await.unwrap();
 
         assert_eq!(*captured.lock().unwrap(), b"response body");
+    }
+
+    #[tokio::test]
+    async fn block_layer_survives_poisoned_lock() {
+        let mut svc = make_service(1152);
+        let handler = Arc::clone(&svc.block_handler);
+        // A panic while the lock is held poisons it.
+        let _ = std::thread::spawn(move || {
+            let _guard = handler.lock().unwrap();
+            panic!("poison the BlockHandler lock");
+        })
+        .join();
+
+        let resp = svc
+            .call(make_post(b"</3>;ver=1.0", None, 47))
+            .await
+            .unwrap()
+            .response
+            .unwrap();
+
+        assert_eq!(response_code(&resp), "2.01");
     }
 }
