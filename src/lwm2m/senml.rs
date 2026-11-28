@@ -295,6 +295,42 @@ fn name_link(link: &str, objects: &Objects) -> Value {
     }
 }
 
+/// Narrow a decoded payload to the container at `path`, as Python's
+/// `extract_payload_at_uri`.  The object's `_urn` is kept on the result.
+/// Returns `None` if a level is missing or not an object.
+pub fn extract_payload_at_path(payload: Value, path: &[u32]) -> Option<Value> {
+    if path.is_empty() {
+        return Some(payload);
+    }
+    let mut node = first_value(payload, |_| true)?;
+    let urn = node.get("_urn").cloned();
+    if let Some(inst_id) = path.get(1) {
+        node = take_entry(node, &inst_id.to_string())?;
+    }
+    if path.len() > 2 {
+        node = first_value(node, |key| key != "_urn")?;
+    }
+    if let (Some(urn), Some(map)) = (urn, node.as_object_mut()) {
+        map.entry("_urn").or_insert(urn);
+    }
+    Some(node)
+}
+
+fn first_value(value: Value, accept: impl Fn(&str) -> bool) -> Option<Value> {
+    value
+        .as_object()?
+        .iter()
+        .find(|(key, _)| accept(key))
+        .map(|(_, v)| v.clone())
+}
+
+fn take_entry(value: Value, key: &str) -> Option<Value> {
+    match value {
+        Value::Object(mut map) => map.remove(key),
+        _ => None,
+    }
+}
+
 // ── Tests ─────────────────────────────────────────────────────────────────────
 
 #[cfg(test)]
@@ -472,5 +508,44 @@ mod tests {
             record("/32765/0/2/1", 3, "y"),
         ]);
         assert_eq!(content_paths(&data), vec![vec![32765, 0, 2]]);
+    }
+
+    #[test]
+    fn extract_resource() {
+        let payload = decode(vec![record("/32765/0/1", 3, "a")]);
+        assert_eq!(
+            extract_payload_at_path(payload, &[32765, 0, 1]),
+            Some(json!({"vs": "a", "ts": 1, "_urn": URN}))
+        );
+    }
+
+    #[test]
+    fn extract_instance() {
+        let payload = decode(vec![record("/32765/0/1", 3, "a")]);
+        assert_eq!(
+            extract_payload_at_path(payload, &[32765, 0]),
+            Some(json!({"string_single": {"vs": "a", "ts": 1}, "_urn": URN}))
+        );
+    }
+
+    #[test]
+    fn extract_object() {
+        let payload = decode(vec![record("/32765/0/15", 2, 5)]);
+        assert_eq!(
+            extract_payload_at_path(payload, &[32765]),
+            Some(json!({"_urn": URN, "0": {"unsigned_integer_single": {"vi": 5, "ts": 1}}}))
+        );
+    }
+
+    #[test]
+    fn extract_root() {
+        let payload = decode(vec![record("/32765/0/1", 3, "a")]);
+        assert_eq!(extract_payload_at_path(payload.clone(), &[]), Some(payload));
+    }
+
+    #[test]
+    fn extract_missing_instance() {
+        let payload = decode(vec![record("/32765/0/1", 3, "a")]);
+        assert_eq!(extract_payload_at_path(payload, &[32765, 5]), None);
     }
 }
