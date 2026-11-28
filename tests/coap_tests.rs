@@ -627,3 +627,74 @@ async fn coap_separate_response_completes_read() {
 
     gw.stop().await;
 }
+
+/// RFC 7959 Block2 on the client through the full server: a large read
+/// response arrives in three blocks, requested one after another, and the
+/// operation completes. (Read results carry only the response code.)
+#[tokio::test]
+async fn coap_block2_read_is_reassembled() {
+    use coap_lite::block_handler::BlockValue;
+    use lwm2mserver_rs::{
+        lwm2m::server::DispatchRequest,
+        model::{LwM2mCommand, PendingOperation, ResourcePath, ResourceValue},
+    };
+
+    let gw = common::TestGateway::start().await;
+    let device = UdpSocket::bind("[::1]:0").await.unwrap();
+    let (response_tx, response_rx) = tokio::sync::oneshot::channel();
+    let read = LwM2mCommand::Read {
+        path: ResourcePath {
+            object_id: 3,
+            instance_id: 0,
+            resource_id: 0,
+        },
+    };
+    gw.dispatch_tx
+        .send(DispatchRequest {
+            addr: device.local_addr().unwrap(),
+            ops: vec![PendingOperation::new(1, read, response_tx)],
+        })
+        .await
+        .unwrap();
+
+    let body = "0123456789abcdef".repeat(3);
+    for num in 0..3 {
+        let request = Packet::from_bytes(&recv_packet(&device).await).unwrap();
+        let requested = request
+            .get_first_option_as::<BlockValue>(CoapOption::Block2)
+            .map_or(0, |b| b.unwrap().num as usize);
+        assert_eq!(requested, num);
+
+        let mut ack = Packet::new();
+        ack.header.set_type(MessageType::Acknowledgement);
+        ack.header.code = MessageClass::Response(Status::Content);
+        ack.header.message_id = request.header.message_id;
+        ack.set_token(request.get_token().to_vec());
+        ack.add_option_as(
+            CoapOption::Block2,
+            BlockValue::new(num, num < 2, 16).unwrap(),
+        );
+        ack.payload = body.as_bytes()[num * 16..(num + 1) * 16].to_vec();
+        device
+            .send_to(&ack.to_bytes().unwrap(), gw.coap_addr)
+            .await
+            .unwrap();
+    }
+
+    let result = tokio::time::timeout(Duration::from_secs(2), response_rx)
+        .await
+        .expect("read must complete")
+        .unwrap();
+    assert!(
+        matches!(
+            result,
+            Ok(ResourceValue::CoapResponse {
+                class: 2,
+                detail: 5
+            })
+        ),
+        "unexpected read result: {result:?}"
+    );
+
+    gw.stop().await;
+}

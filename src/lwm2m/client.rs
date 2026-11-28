@@ -5,6 +5,8 @@
 //! CoAP client (downlink requests to devices) as a tower service stack.
 //!
 //! Stack (outer → inner):
+//!   [`BlockReadLayer`] — client side of RFC 7959 Block2: fetches the
+//!     remaining blocks of a large GET response.
 //!   [`BlockWriteLayer`] — client side of RFC 7959 Block1: splits oversized
 //!     PUT payloads into per-block exchanges through the inner service.
 //!   [`ExchangeService`] — one confirmable request/ACK exchange with RFC 7252
@@ -70,6 +72,9 @@ const SEPARATE_RESPONSE_TIMEOUT: Duration = Duration::from_secs(22);
 /// The device may negotiate down to a smaller SZX in its Continue responses.
 const BLOCK_SZX: u8 = 5;
 
+/// Upper bound for a response body reassembled from Block2 chunks.
+const MAX_BLOCK2_BODY: usize = 64 * 1024;
+
 /// Extra exchanges for one block whose exchange timed out, before the whole
 /// block-wise write fails. Lets a long FOTA transfer survive a short outage.
 const BLOCK_RESUME_ATTEMPTS: u32 = 2;
@@ -95,6 +100,9 @@ pub enum ClientError {
     /// The device answered the final Block1 block with 2.31 Continue.
     #[error("Unexpected 2.31 Continue on final block")]
     UnexpectedContinue,
+    /// A Block2 response carried the wrong block or grew too large.
+    #[error("Invalid Block2 response")]
+    InvalidBlock2,
 }
 
 /// One confirmable request/response exchange with a device.
@@ -118,6 +126,7 @@ pub fn coap_client_service(socket: Arc<UdpSocket>, acks: AckMap) -> CoapClientSe
     ServiceBuilder::new()
         .boxed_clone()
         .concurrency_limit(MAX_CONCURRENT_EXCHANGES)
+        .layer(BlockReadLayer)
         .layer(BlockWriteLayer)
         .service(ExchangeService::new(socket, acks))
 }
@@ -397,6 +406,101 @@ impl<S> Layer<S> for BlockWriteLayer {
     }
 }
 
+// ── Block-wise read layer ─────────────────────────────────────────────────────
+
+/// Tower service implementing the client side of RFC 7959 Block2: when the
+/// response to a GET announces more blocks, the next blocks are requested
+/// one by one, and the caller gets one response with the whole body. Other
+/// requests pass through unchanged.
+#[derive(Clone)]
+pub struct BlockReadService<S> {
+    inner: S,
+}
+
+impl<S> Service<Exchange> for BlockReadService<S>
+where
+    S: Service<Exchange, Response = Packet, Error = ClientError> + Clone + Send + 'static,
+    S::Future: Send,
+{
+    type Response = Packet;
+    type Error = ClientError;
+    type Future = Pin<Box<dyn Future<Output = std::result::Result<Packet, ClientError>> + Send>>;
+
+    fn poll_ready(&mut self, cx: &mut Context<'_>) -> Poll<std::result::Result<(), ClientError>> {
+        self.inner.poll_ready(cx)
+    }
+
+    fn call(&mut self, ex: Exchange) -> Self::Future {
+        if ex.packet.header.code != MessageClass::Request(Method::Get) {
+            return Box::pin(self.inner.call(ex));
+        }
+        let (addr, op_id, request) = (ex.addr, ex.op_id, ex.packet.clone());
+        let first = self.inner.call(ex);
+        // Move the ready inner service into the future (tower clone idiom).
+        let clone = self.inner.clone();
+        let mut inner = std::mem::replace(&mut self.inner, clone);
+
+        Box::pin(async move {
+            let mut response = first.await?;
+            let Some(mut block) = block2(&response) else {
+                return Ok(response);
+            };
+            let mut body = std::mem::take(&mut response.payload);
+            while block.more {
+                let next = block.num as usize + 1;
+                let follow_up = block2_request(&request, next, block.size())?;
+                let chunk = send_block(&mut inner, addr, op_id, follow_up).await?;
+                block = block2(&chunk)
+                    .filter(|b| b.num as usize == next)
+                    .ok_or(ClientError::InvalidBlock2)?;
+                body.extend_from_slice(&chunk.payload);
+                if body.len() > MAX_BLOCK2_BODY {
+                    return Err(ClientError::InvalidBlock2);
+                }
+            }
+            debug!(%addr, op_id, bytes = body.len(), "Block2 read complete");
+            response.clear_option(CoapOption::Block2);
+            response.payload = body;
+            Ok(response)
+        })
+    }
+}
+
+/// The Block2 option of a 2.05 Content response, if any.
+fn block2(response: &Packet) -> Option<BlockValue> {
+    if response.header.code != MessageClass::Response(Status::Content) {
+        return None;
+    }
+    response
+        .get_first_option_as::<BlockValue>(CoapOption::Block2)
+        .and_then(|x| x.ok())
+}
+
+/// The original request asking for block `num` (RFC 7959 §2.4).
+fn block2_request(
+    request: &Packet,
+    num: usize,
+    size: usize,
+) -> std::result::Result<Packet, ClientError> {
+    let block = BlockValue::new(num, false, size).map_err(|_| ClientError::InvalidBlock2)?;
+    let mut packet = request.clone();
+    packet.clear_option(CoapOption::Block2);
+    packet.add_option_as(CoapOption::Block2, block);
+    Ok(packet)
+}
+
+/// Tower layer wrapping a service with [`BlockReadService`].
+#[derive(Clone, Copy, Default)]
+pub struct BlockReadLayer;
+
+impl<S> Layer<S> for BlockReadLayer {
+    type Service = BlockReadService<S>;
+
+    fn layer(&self, inner: S) -> Self::Service {
+        BlockReadService { inner }
+    }
+}
+
 // ── Dispatch driver ──────────────────────────────────────────────────────────
 
 pub async fn run(
@@ -489,12 +593,12 @@ async fn dispatch_op(
             mark_device_offline(&registry, addr, &event_sender).await;
             Err(LwM2mError::Timeout)
         }
-        Err(ClientError::Reset) | Err(ClientError::UnexpectedContinue) => {
-            Err(LwM2mError::CoapError {
-                class: 5,
-                detail: 0,
-            })
-        }
+        Err(ClientError::Reset)
+        | Err(ClientError::UnexpectedContinue)
+        | Err(ClientError::InvalidBlock2) => Err(LwM2mError::CoapError {
+            class: 5,
+            detail: 0,
+        }),
         Err(ClientError::Encode(e)) => {
             warn!(op_id = op.id, "Failed to encode CoAP packet: {e}");
             Err(LwM2mError::BadRequest)
@@ -1123,5 +1227,148 @@ mod tests {
         assert!(next.is_err(), "limit must hold back the next exchange");
         drop(in_flight);
         assert!(service.ready().await.is_ok());
+    }
+
+    // ── BlockReadLayer ───────────────────────────────────────────────────────
+
+    /// Inner service standing in for a device that answers GET requests
+    /// with `body` in Block2 chunks of `block_size` bytes.
+    #[derive(Clone)]
+    struct MockBlock2Device {
+        body: Vec<u8>,
+        block_size: usize,
+        calls: Arc<StdMutex<Vec<Packet>>>,
+        /// Answer follow-ups with this block number instead of the requested.
+        wrong_num: Option<usize>,
+    }
+
+    impl MockBlock2Device {
+        fn new(body: Vec<u8>) -> Self {
+            Self {
+                body,
+                block_size: 16,
+                calls: Arc::new(StdMutex::new(Vec::new())),
+                wrong_num: None,
+            }
+        }
+    }
+
+    impl Service<Exchange> for MockBlock2Device {
+        type Response = Packet;
+        type Error = ClientError;
+        type Future =
+            Pin<Box<dyn Future<Output = std::result::Result<Packet, ClientError>> + Send>>;
+
+        fn poll_ready(
+            &mut self,
+            _cx: &mut Context<'_>,
+        ) -> Poll<std::result::Result<(), ClientError>> {
+            Poll::Ready(Ok(()))
+        }
+
+        fn call(&mut self, ex: Exchange) -> Self::Future {
+            self.calls.lock().unwrap().push(ex.packet.clone());
+            let requested = ex
+                .packet
+                .get_first_option_as::<BlockValue>(CoapOption::Block2)
+                .and_then(|x| x.ok())
+                .map_or(0, |b| b.num as usize);
+            let num = match (requested, self.wrong_num) {
+                (n, Some(wrong)) if n > 0 => wrong,
+                (n, _) => n,
+            };
+            let start = num * self.block_size;
+            let end = (start + self.block_size).min(self.body.len());
+            let more = end < self.body.len();
+
+            let mut ack = Packet::new();
+            ack.header.set_type(MessageType::Acknowledgement);
+            ack.header.code = MessageClass::Response(Status::Content);
+            ack.set_token(ex.packet.get_token().to_vec());
+            ack.add_option_as(
+                CoapOption::Block2,
+                BlockValue::new(num, more, self.block_size).unwrap(),
+            );
+            ack.payload = self.body[start..end].to_vec();
+            Box::pin(std::future::ready(Ok(ack)))
+        }
+    }
+
+    fn get_packet() -> Packet {
+        let mut packet = put_packet(b"");
+        packet.header.code = MessageClass::Request(Method::Get);
+        packet.clear_option(CoapOption::ContentFormat);
+        packet
+    }
+
+    #[tokio::test]
+    async fn block2_response_is_reassembled() {
+        let body: Vec<u8> = (0..50u8).collect();
+        let mock = MockBlock2Device::new(body.clone());
+        let calls = Arc::clone(&mock.calls);
+        let mut svc = BlockReadLayer.layer(mock);
+
+        let response = svc
+            .ready()
+            .await
+            .unwrap()
+            .call(exchange(get_packet(), any_peer()))
+            .await
+            .unwrap();
+
+        assert_eq!(response.payload, body);
+        assert_eq!(
+            response.header.code,
+            MessageClass::Response(Status::Content)
+        );
+        assert!(response
+            .get_first_option_as::<BlockValue>(CoapOption::Block2)
+            .is_none());
+        let calls = calls.lock().unwrap();
+        let nums: Vec<usize> = calls[1..]
+            .iter()
+            .map(|p| {
+                p.get_first_option_as::<BlockValue>(CoapOption::Block2)
+                    .unwrap()
+                    .unwrap()
+                    .num as usize
+            })
+            .collect();
+        assert_eq!(nums, [1, 2, 3], "follow-ups request the next blocks");
+        assert!(calls
+            .iter()
+            .all(|p| p.header.code == MessageClass::Request(Method::Get)));
+    }
+
+    #[tokio::test]
+    async fn block2_with_unexpected_block_number_is_an_error() {
+        let mut mock = MockBlock2Device::new(vec![1u8; 50]);
+        mock.wrong_num = Some(0);
+        let mut svc = BlockReadLayer.layer(mock);
+
+        let result = svc
+            .ready()
+            .await
+            .unwrap()
+            .call(exchange(get_packet(), any_peer()))
+            .await;
+
+        assert!(matches!(result, Err(ClientError::InvalidBlock2)));
+    }
+
+    #[tokio::test]
+    async fn block2_on_non_get_request_is_passed_through() {
+        let mock = MockBlock2Device::new(vec![1u8; 50]);
+        let calls = Arc::clone(&mock.calls);
+        let mut svc = BlockReadLayer.layer(mock);
+
+        svc.ready()
+            .await
+            .unwrap()
+            .call(exchange(put_packet(b"x"), any_peer()))
+            .await
+            .unwrap();
+
+        assert_eq!(calls.lock().unwrap().len(), 1);
     }
 }
