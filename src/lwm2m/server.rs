@@ -136,6 +136,13 @@ impl Reply {
         }
     }
 
+    fn follow_up(follow_up: impl Future<Output = ()> + Send + 'static) -> Self {
+        Self {
+            response: None,
+            follow_up: Arc::new(std::sync::Mutex::new(Some(Box::pin(follow_up)))),
+        }
+    }
+
     /// Takes the follow-up. Clones share it, so a replayed reply never starts
     /// the same work twice.
     pub fn take_follow_up(&self) -> Option<FollowUp> {
@@ -765,23 +772,22 @@ async fn handle_bootstrap(
         };
         info!(device = %endpoint, activity = "inclusion", "Device needs authentication");
 
-        // Device needs 0.5–3 s after sending /bs to open its receive socket.
-        let delay_ms = 500 + rand_core::OsRng.next_u32() % 2501;
-        tokio::time::sleep(Duration::from_millis(delay_ms as u64)).await;
-
-        let mut get = Packet::new();
-        get.header.set_type(MessageType::Confirmable);
-        get.header.code = MessageClass::Request(Method::Get);
-        get.header.message_id = mid;
-        get.set_token(token[..4].to_vec());
-        get.add_option(CoapOption::UriPath, b"0".to_vec());
-        get.add_option(CoapOption::UriPath, b"0".to_vec());
-
-        let bytes = get
-            .to_bytes()
-            .map_err(|e| crate::error::Error::Coap(format!("{e:?}")))?;
-        send_bootstrap_packet(socket, &bytes, addr).await?;
-        info!(device = %endpoint, activity = "inclusion", "Bootstrap read security object");
+        // A follow-up, so the delay does not hold a handler slot.
+        let socket = socket.clone();
+        let read = async move {
+            // Device needs 0.5–3 s after sending /bs to open its receive socket.
+            let delay_ms = 500 + rand_core::OsRng.next_u32() % 2501;
+            tokio::time::sleep(Duration::from_millis(delay_ms as u64)).await;
+            match read_security_object(&socket, addr, token, mid).await {
+                Ok(()) => {
+                    info!(device = %endpoint, activity = "inclusion", "Bootstrap read security object")
+                }
+                Err(e) => {
+                    warn!(device = %endpoint, activity = "inclusion", "Bootstrap GET /0/0 failed: {e}")
+                }
+            }
+        };
+        return Ok(Reply::follow_up(read));
     }
     // else: cert cached, awaiting user approval — event already emitted, nothing more to do.
 
@@ -791,6 +797,27 @@ async fn handle_bootstrap(
 /// Bootstrap traffic (POST /bs) is answered without MAC-layer encryption.
 pub(super) fn is_bootstrap_request(packet: &Packet) -> bool {
     uri_path(packet).trim_start_matches('/') == BS_PATH
+}
+
+/// Sends GET /0/0 (the device's security object) in the bootstrap phase.
+async fn read_security_object(
+    socket: &UdpSocket,
+    addr: SocketAddr,
+    token: [u8; 8],
+    mid: u16,
+) -> Result<()> {
+    let mut get = Packet::new();
+    get.header.set_type(MessageType::Confirmable);
+    get.header.code = MessageClass::Request(Method::Get);
+    get.header.message_id = mid;
+    get.set_token(token[..4].to_vec());
+    get.add_option(CoapOption::UriPath, b"0".to_vec());
+    get.add_option(CoapOption::UriPath, b"0".to_vec());
+
+    let bytes = get
+        .to_bytes()
+        .map_err(|e| crate::error::Error::Coap(format!("{e:?}")))?;
+    send_bootstrap_packet(socket, &bytes, addr).await
 }
 
 fn make_response_bytes(
@@ -2603,5 +2630,30 @@ mod tests {
             pkt.header.code,
             MessageClass::Response(Status::InternalServerError)
         );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn bootstrap_reads_security_object_in_follow_up() {
+        let (ctx, _tmp, _rx) = test_ctx().await;
+        let device = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let mut service = MessageHandler::new(ctx);
+
+        let reply = service
+            .call(InboundMessage {
+                addr: device.local_addr().unwrap(),
+                packet: bootstrap_packet("new-device", 0x0022),
+            })
+            .await
+            .unwrap();
+
+        let follow_up = reply.take_follow_up().expect("GET /0/0 follows reply");
+        follow_up.await;
+        let mut buf = [0u8; MAX_PACKET];
+        let (len, _) = tokio::time::timeout(Duration::from_secs(1), device.recv_from(&mut buf))
+            .await
+            .expect("GET /0/0 sent")
+            .unwrap();
+        let get = Packet::from_bytes(&buf[..len]).unwrap();
+        assert_eq!(get.header.code, MessageClass::Request(Method::Get));
     }
 }
