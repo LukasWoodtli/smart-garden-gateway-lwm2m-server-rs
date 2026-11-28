@@ -72,6 +72,10 @@ const SEPARATE_RESPONSE_TIMEOUT: Duration = Duration::from_secs(22);
 /// The device may negotiate down to a smaller SZX in its Continue responses.
 const BLOCK_SZX: u8 = 5;
 
+/// Restarts of a block-wise write after the device answered 4.13 (smaller
+/// blocks needed) or 4.08 (transfer state lost).
+const BLOCK_RESTARTS: u32 = 2;
+
 /// Upper bound for a response body reassembled from Block2 chunks.
 const MAX_BLOCK2_BODY: usize = 64 * 1024;
 
@@ -287,90 +291,169 @@ where
         self.inner.poll_ready(cx)
     }
 
-    fn call(&mut self, mut ex: Exchange) -> Self::Future {
-        let needs_block_transfer = ex.packet.header.code == MessageClass::Request(Method::Put)
-            && ex.packet.payload.len() > BLOCK_THRESHOLD;
-        if !needs_block_transfer {
+    fn call(&mut self, ex: Exchange) -> Self::Future {
+        let is_write = ex.packet.header.code == MessageClass::Request(Method::Put)
+            && !ex.packet.payload.is_empty();
+        if !is_write {
             return Box::pin(self.inner.call(ex));
         }
 
         // Move the ready inner service into the future (tower clone idiom).
         let clone = self.inner.clone();
         let mut inner = std::mem::replace(&mut self.inner, clone);
-
-        Box::pin(async move {
-            let addr = ex.addr;
-            let op_id = ex.op_id;
-            let mut first_ack_tx = ex.first_ack_tx.take();
-            let payload = std::mem::take(&mut ex.packet.payload);
-            let template = ex.packet;
-
-            let total = payload.len();
-            let mut block_size = BLOCK_THRESHOLD;
-            let mut offset = 0usize;
-
-            info!(%addr, op_id, szx = BLOCK_SZX, "Block write: {} bytes", total);
-
-            loop {
-                let end = (offset + block_size).min(total);
-                let more = end < total;
-                let block_num = offset / block_size;
-                let block1 = BlockValue::new(block_num, more, block_size)
-                    .map_err(|e| ClientError::Encode(format!("{e:?}")))?;
-
-                let mut packet = template.clone();
-                packet.add_option_as(CoapOption::Block1, block1);
-                packet.payload = payload[offset..end].to_vec();
-                debug!(%addr, op_id, block_num, more, bytes = end - offset, "Block1 PUT");
-
-                let ack = send_block(&mut inner, addr, op_id, packet).await?;
-
-                match ack.header.code {
-                    MessageClass::Response(Status::Continue) => {
-                        if !more {
-                            // The last block must not elicit Continue — device error.
-                            return Err(ClientError::UnexpectedContinue);
-                        }
-                        // Signal the FOTA handler that the transfer has started.
-                        if let Some(tx) = first_ack_tx.take() {
-                            let _ = tx.send(Ok(ResourceValue::CoapResponse {
-                                class: 2,
-                                detail: 31,
-                            }));
-                        }
-                        // Honor the device's SZX negotiation (RFC 7959 §2.5).
-                        if let Some(dev_block) = ack
-                            .get_first_option_as::<BlockValue>(CoapOption::Block1)
-                            .and_then(|x| x.ok())
-                        {
-                            if dev_block.num as usize != block_num {
-                                warn!(%addr, op_id, block_num, acked = dev_block.num,
-                                    "Block write: device acknowledged another block");
-                                return Err(ClientError::InvalidBlock1);
-                            }
-                            if dev_block.size() < block_size {
-                                info!(%addr, op_id, old_size = block_size, new_size = dev_block.size(),
-                                    "Block write: device negotiated smaller block size");
-                                block_size = dev_block.size();
-                            }
-                        }
-                        offset = end;
-                    }
-                    MessageClass::Response(status) => {
-                        let (class, detail) = super::response_type_to_class_detail(status);
-                        if class == 2 {
-                            info!(%addr, op_id, "Block write complete");
-                        } else {
-                            warn!(%addr, op_id, block_num, "Block write rejected: {class}.{detail:02}");
-                        }
-                        return Ok(ack);
-                    }
-                    // Non-response codes are decoded (to 5.00) by the caller.
-                    _ => return Ok(ack),
-                }
-            }
-        })
+        Box::pin(async move { write(&mut inner, ex).await })
     }
+}
+
+/// Writes the payload of `ex`, block-wise if it is above the threshold.
+/// A device that answers 4.13 gets the payload again in the smaller blocks
+/// it asks for (RFC 7959 §2.9.3, as Wakaama does); a device that lost the
+/// transfer (4.08) gets it again from block 0.
+async fn write<S>(inner: &mut S, mut ex: Exchange) -> std::result::Result<Packet, ClientError>
+where
+    S: Service<Exchange, Response = Packet, Error = ClientError>,
+{
+    let (addr, op_id) = (ex.addr, ex.op_id);
+    let mut first_ack_tx = ex.first_ack_tx.take();
+    let payload = std::mem::take(&mut ex.packet.payload);
+    let template = ex.packet;
+    let mut block_size = (payload.len() > BLOCK_THRESHOLD).then_some(BLOCK_THRESHOLD);
+
+    let mut restarts = 0;
+    loop {
+        let ack = match block_size {
+            None => {
+                let mut packet = template.clone();
+                packet.payload = payload.clone();
+                send_block(inner, addr, op_id, packet).await?
+            }
+            Some(size) => {
+                let blocks = Blocks {
+                    template: &template,
+                    payload: &payload,
+                    size,
+                };
+                write_blocks(inner, addr, op_id, blocks, &mut first_ack_tx).await?
+            }
+        };
+        let retry_size = match ack.header.code {
+            MessageClass::Response(Status::RequestEntityTooLarge) => {
+                block_size_hint(&ack).filter(|hint| block_size.map_or(true, |size| *hint < size))
+            }
+            MessageClass::Response(Status::RequestEntityIncomplete) => block_size,
+            _ => None,
+        };
+        match retry_size {
+            Some(size) if restarts < BLOCK_RESTARTS => {
+                restarts += 1;
+                info!(%addr, op_id, size, restarts, "Block write: restarting");
+                block_size = Some(size);
+            }
+            _ => return Ok(ack),
+        }
+    }
+}
+
+/// A payload to send in Block1 blocks of `size` bytes.
+struct Blocks<'a> {
+    template: &'a Packet,
+    payload: &'a [u8],
+    size: usize,
+}
+
+/// Sends all blocks, from block 0. Returns the device's final response, or
+/// its error response to a block.
+async fn write_blocks<S>(
+    inner: &mut S,
+    addr: SocketAddr,
+    op_id: u32,
+    blocks: Blocks<'_>,
+    first_ack_tx: &mut Option<oneshot::Sender<LwM2mResult>>,
+) -> std::result::Result<Packet, ClientError>
+where
+    S: Service<Exchange, Response = Packet, Error = ClientError>,
+{
+    let total = blocks.payload.len();
+    let mut block_size = blocks.size;
+    let mut offset = 0usize;
+
+    info!(%addr, op_id, block_size, "Block write: {} bytes", total);
+
+    loop {
+        let end = (offset + block_size).min(total);
+        let more = end < total;
+        let block_num = offset / block_size;
+        let block1 = BlockValue::new(block_num, more, block_size)
+            .map_err(|e| ClientError::Encode(format!("{e:?}")))?;
+
+        let mut packet = blocks.template.clone();
+        packet.add_option_as(CoapOption::Block1, block1);
+        packet.payload = blocks.payload[offset..end].to_vec();
+        debug!(%addr, op_id, block_num, more, bytes = end - offset, "Block1 PUT");
+
+        let ack = send_block(inner, addr, op_id, packet).await?;
+
+        match ack.header.code {
+            MessageClass::Response(Status::Continue) => {
+                if !more {
+                    // The last block must not elicit Continue — device error.
+                    return Err(ClientError::UnexpectedContinue);
+                }
+                // Signal the FOTA handler that the transfer has started.
+                if let Some(tx) = first_ack_tx.take() {
+                    let _ = tx.send(Ok(ResourceValue::CoapResponse {
+                        class: 2,
+                        detail: 31,
+                    }));
+                }
+                // Honor the device's SZX negotiation (RFC 7959 §2.5).
+                if let Some(dev_block) = ack
+                    .get_first_option_as::<BlockValue>(CoapOption::Block1)
+                    .and_then(|x| x.ok())
+                {
+                    if dev_block.num as usize != block_num {
+                        warn!(%addr, op_id, block_num, acked = dev_block.num,
+                            "Block write: device acknowledged another block");
+                        return Err(ClientError::InvalidBlock1);
+                    }
+                    if dev_block.size() < block_size {
+                        info!(%addr, op_id, old_size = block_size, new_size = dev_block.size(),
+                            "Block write: device negotiated smaller block size");
+                        block_size = dev_block.size();
+                    }
+                }
+                offset = end;
+            }
+            MessageClass::Response(status) => {
+                let (class, detail) = super::response_type_to_class_detail(status);
+                if class == 2 {
+                    info!(%addr, op_id, "Block write complete");
+                } else {
+                    warn!(%addr, op_id, block_num, "Block write rejected: {class}.{detail:02}");
+                }
+                return Ok(ack);
+            }
+            // Non-response codes are decoded (to 5.00) by the caller.
+            _ => return Ok(ack),
+        }
+    }
+}
+
+/// Block size a 4.13 response asks for: the size of its Block1 option, or
+/// the largest block size that fits its Size1 option (RFC 7959 §2.9.3).
+fn block_size_hint(ack: &Packet) -> Option<usize> {
+    if let Some(Ok(block)) = ack.get_first_option_as::<BlockValue>(CoapOption::Block1) {
+        return Some(block.size());
+    }
+    let size1 = ack
+        .get_option(CoapOption::Size1)?
+        .front()?
+        .iter()
+        .fold(0usize, |acc, byte| (acc << 8) | usize::from(*byte));
+    (4..=10u32)
+        .rev()
+        .map(|exp| 1usize << exp)
+        .find(|size| *size <= size1)
 }
 
 /// Sends one block. A block whose exchange timed out is sent again (with a
@@ -910,6 +993,11 @@ mod tests {
         lost_calls: Vec<usize>,
         /// Acknowledge every block as block 0 (a confused device).
         ack_block_zero: bool,
+        /// Largest payload the device accepts; larger ones get 4.13 with a
+        /// Block1 size hint.
+        max_payload: Option<usize>,
+        /// Indices of calls answered with 4.08 (device lost the transfer).
+        incomplete_calls: Vec<usize>,
     }
 
     impl MockDevice {
@@ -921,7 +1009,28 @@ mod tests {
                 always_continue: false,
                 lost_calls: Vec::new(),
                 ack_block_zero: false,
+                max_payload: None,
+                incomplete_calls: Vec::new(),
             }
+        }
+    }
+
+    impl MockDevice {
+        fn error_ack(&self, index: usize, request: &Packet) -> Option<Packet> {
+            let mut ack = Packet::new();
+            ack.header.set_type(MessageType::Acknowledgement);
+            ack.set_token(request.get_token().to_vec());
+            if self.incomplete_calls.contains(&index) {
+                ack.header.code = MessageClass::Response(Status::RequestEntityIncomplete);
+                return Some(ack);
+            }
+            let max = self.max_payload?;
+            if request.payload.len() <= max {
+                return None;
+            }
+            ack.header.code = MessageClass::Response(Status::RequestEntityTooLarge);
+            ack.add_option_as(CoapOption::Block1, BlockValue::new(0, true, max).unwrap());
+            Some(ack)
         }
     }
 
@@ -946,6 +1055,9 @@ mod tests {
             };
             if self.lost_calls.contains(&index) {
                 return Box::pin(std::future::ready(Err(ClientError::Timeout)));
+            }
+            if let Some(ack) = self.error_ack(index, &ex.packet) {
+                return Box::pin(std::future::ready(Ok(ack)));
             }
             let block1 = ex
                 .packet
@@ -1138,6 +1250,115 @@ mod tests {
 
         assert!(matches!(result, Err(ClientError::InvalidBlock1)));
         assert_eq!(calls.lock().unwrap().len(), 2, "stops at the mismatch");
+    }
+
+    fn payload_sizes(calls: &StdMutex<Vec<Packet>>) -> Vec<usize> {
+        calls
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|p| p.payload.len())
+            .collect()
+    }
+
+    #[test]
+    fn block_size_hint_uses_block1_or_size1() {
+        let mut ack = Packet::new();
+        ack.header.code = MessageClass::Response(Status::RequestEntityTooLarge);
+        assert_eq!(block_size_hint(&ack), None);
+
+        ack.add_option(CoapOption::Size1, 300u16.to_be_bytes().to_vec());
+        assert_eq!(block_size_hint(&ack), Some(256));
+
+        ack.add_option_as(CoapOption::Block1, BlockValue::new(0, true, 64).unwrap());
+        assert_eq!(block_size_hint(&ack), Some(64));
+    }
+
+    #[tokio::test]
+    async fn too_large_single_put_is_resent_block_wise() {
+        let mut mock = MockDevice::new(Status::Changed);
+        mock.max_payload = Some(128);
+        let calls = Arc::clone(&mock.calls);
+        let mut svc = BlockWriteLayer.layer(mock);
+        let payload: Vec<u8> = (0..400u32).map(|i| i as u8).collect();
+
+        let ack = svc
+            .ready()
+            .await
+            .unwrap()
+            .call(exchange(put_packet(&payload), any_peer()))
+            .await
+            .unwrap();
+
+        assert_eq!(ack.header.code, MessageClass::Response(Status::Changed));
+        assert_eq!(payload_sizes(&calls), [400, 128, 128, 128, 16]);
+        let calls = calls.lock().unwrap();
+        let resent: Vec<u8> = calls[1..].iter().flat_map(|p| p.payload.clone()).collect();
+        assert_eq!(resent, payload);
+    }
+
+    #[tokio::test]
+    async fn too_large_block_restarts_with_smaller_blocks() {
+        let mut mock = MockDevice::new(Status::Changed);
+        mock.max_payload = Some(256);
+        let calls = Arc::clone(&mock.calls);
+        let mut svc = BlockWriteLayer.layer(mock);
+        let payload = vec![3u8; 1600];
+
+        svc.ready()
+            .await
+            .unwrap()
+            .call(exchange(put_packet(&payload), any_peer()))
+            .await
+            .unwrap();
+
+        let calls = calls.lock().unwrap();
+        assert_eq!(block1_of(&calls[1]).unwrap().num, 0, "restart at block 0");
+        assert!(calls[1..].iter().all(|p| p.payload.len() <= 256));
+        let resent: usize = calls[1..].iter().map(|p| p.payload.len()).sum();
+        assert_eq!(resent, payload.len());
+    }
+
+    #[tokio::test]
+    async fn request_entity_incomplete_restarts_transfer() {
+        let mut mock = MockDevice::new(Status::Changed);
+        mock.incomplete_calls = vec![1];
+        let calls = Arc::clone(&mock.calls);
+        let mut svc = BlockWriteLayer.layer(mock);
+
+        let ack = svc
+            .ready()
+            .await
+            .unwrap()
+            .call(exchange(put_packet(&vec![5u8; 3600]), any_peer()))
+            .await
+            .unwrap();
+
+        assert_eq!(ack.header.code, MessageClass::Response(Status::Changed));
+        let calls = calls.lock().unwrap();
+        assert_eq!(block1_of(&calls[2]).unwrap().num, 0, "restart at block 0");
+    }
+
+    #[tokio::test]
+    async fn repeated_request_entity_incomplete_is_returned() {
+        let mut mock = MockDevice::new(Status::Changed);
+        mock.incomplete_calls = (0..10).collect();
+        let calls = Arc::clone(&mock.calls);
+        let mut svc = BlockWriteLayer.layer(mock);
+
+        let ack = svc
+            .ready()
+            .await
+            .unwrap()
+            .call(exchange(put_packet(&vec![5u8; 3600]), any_peer()))
+            .await
+            .unwrap();
+
+        assert_eq!(
+            ack.header.code,
+            MessageClass::Response(Status::RequestEntityIncomplete)
+        );
+        assert_eq!(calls.lock().unwrap().len(), BLOCK_RESTARTS as usize + 1);
     }
 
     #[tokio::test]
