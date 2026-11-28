@@ -24,7 +24,8 @@ use tokio::{
     task::{JoinError, JoinSet},
 };
 use tokio_util::sync::CancellationToken;
-use tower::{util::BoxService, Service, ServiceBuilder, ServiceExt};
+use tower::{steer::Steer, util::BoxService, Service, ServiceBuilder, ServiceExt};
+use tower_resilience_coalesce::{CoalesceError, CoalesceLayer};
 use tracing::{debug, error, info, warn};
 
 use crate::{
@@ -78,6 +79,27 @@ pub enum ServerError {
     /// The handler failed (for example, a response could not be encoded).
     #[error("{0}")]
     Handler(String),
+    #[error("Coalesced request was cancelled")]
+    CoalesceLeaderCancelled,
+    #[error("Coalesce failed to receive leader result")]
+    CoalesceRecv,
+}
+
+impl From<CoalesceError<ServerError>> for ServerError {
+    fn from(e: CoalesceError<ServerError>) -> Self {
+        match e {
+            CoalesceError::Service(inner) => inner,
+            CoalesceError::LeaderCancelled => ServerError::CoalesceLeaderCancelled,
+            CoalesceError::RecvError => ServerError::CoalesceRecv,
+        }
+    }
+}
+
+/// CoAP deduplication key per RFC 7252 §4.5: (source endpoint, Message ID).
+type DedupKey = (SocketAddr, u16);
+
+fn coap_dedup_key(msg: &InboundMessage) -> DedupKey {
+    (msg.addr, msg.packet.header.message_id)
 }
 
 /// Work that must only start after the response reached the socket, such as
@@ -166,11 +188,47 @@ impl Service<InboundMessage> for MessageHandler {
 type CoapService = BoxService<InboundMessage, Reply, ServerError>;
 type CoapFuture = <CoapService as Service<InboundMessage>>::Future;
 
+/// Singleflight per (peer, MID): a duplicate CON arriving while the original
+/// is still being handled waits for the leader's result instead of running
+/// the handler again (RFC 7252 §4.5).
+fn coap_coalesce_layer() -> CoalesceLayer<DedupKey, InboundMessage, fn(&InboundMessage) -> DedupKey>
+{
+    CoalesceLayer::builder(coap_dedup_key as fn(&InboundMessage) -> DedupKey)
+        .name("coap-coalesce")
+        .build()
+}
+
 fn coap_service(ctx: ServerCtx) -> CoapService {
+    coap_stack(MessageHandler::new(ctx))
+}
+
+fn coap_stack<S>(handler: S) -> CoapService
+where
+    S: Service<InboundMessage, Response = Reply, Error = ServerError> + Clone + Send + 'static,
+    S::Future: Send + 'static,
+{
+    let requests = ServiceBuilder::new()
+        .boxed()
+        .map_err(ServerError::from)
+        .layer(coap_coalesce_layer())
+        .service(handler.clone());
+    let others = BoxService::new(handler);
     ServiceBuilder::new()
         .boxed()
         .concurrency_limit(MAX_CONCURRENT_PACKETS)
-        .service(MessageHandler::new(ctx))
+        .service(Steer::new(vec![requests, others], route_by_type))
+}
+
+const REQUEST_STACK: usize = 0;
+const OTHER_STACK: usize = 1;
+
+/// Only device requests (CON/NON) go through the dedup layers. ACK and RST
+/// carry our own message IDs, which can equal the ID of a device request.
+fn route_by_type(msg: &InboundMessage, _: &[CoapService]) -> usize {
+    match msg.packet.header.get_type() {
+        MessageType::Confirmable | MessageType::NonConfirmable => REQUEST_STACK,
+        MessageType::Acknowledgement | MessageType::Reset => OTHER_STACK,
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1726,5 +1784,163 @@ mod tests {
             reply.take_follow_up().is_some(),
             "write phase follows reply"
         );
+    }
+
+    // Coalesce-layer tests exercise the production layer with service_fn mocks.
+
+    use std::sync::atomic::AtomicUsize;
+    use tower::Layer as _;
+
+    fn counted_service<F>(
+        f: F,
+    ) -> (
+        impl Service<InboundMessage, Response = Reply, Error = ServerError, Future = impl Send> + Clone,
+        Arc<AtomicUsize>,
+    )
+    where
+        F: Fn(usize) -> std::result::Result<Reply, ServerError> + Clone + Send + 'static,
+    {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let c = Arc::clone(&calls);
+        let svc = tower::service_fn(move |_msg: InboundMessage| {
+            let f = f.clone();
+            let attempt = c.fetch_add(1, Ordering::SeqCst);
+            async move { f(attempt) }
+        });
+        (svc, calls)
+    }
+
+    fn message(peer: &str, kind: MessageType, mid: u16) -> InboundMessage {
+        let mut packet = Packet::new();
+        packet.header.set_type(kind);
+        packet.header.message_id = mid;
+        InboundMessage {
+            addr: peer.parse().unwrap(),
+            packet,
+        }
+    }
+
+    fn coalesce_msg(peer: &str, mid: u16) -> InboundMessage {
+        message(peer, MessageType::Confirmable, mid)
+    }
+
+    #[test]
+    fn coalesce_error_mapping() {
+        assert!(matches!(
+            ServerError::from(CoalesceError::Service(ServerError::Handler("x".into()))),
+            ServerError::Handler(_)
+        ));
+        assert!(matches!(
+            ServerError::from(CoalesceError::<ServerError>::LeaderCancelled),
+            ServerError::CoalesceLeaderCancelled
+        ));
+        assert!(matches!(
+            ServerError::from(CoalesceError::<ServerError>::RecvError),
+            ServerError::CoalesceRecv
+        ));
+    }
+
+    #[tokio::test]
+    async fn coalesce_distinct_keys_not_coalesced() {
+        let (inner, calls) = counted_service(|_| Ok(Reply::default()));
+        let mut svc = coap_coalesce_layer().layer(inner);
+
+        for msg in [
+            coalesce_msg("10.0.0.1:1234", 0x0001),
+            coalesce_msg("10.0.0.1:1234", 0x0002),
+            coalesce_msg("10.0.0.2:1234", 0x0001),
+        ] {
+            svc.ready().await.unwrap().call(msg).await.unwrap();
+        }
+
+        assert_eq!(calls.load(Ordering::SeqCst), 3);
+    }
+
+    #[tokio::test]
+    async fn coalesce_concurrent_duplicates_invoke_service_once() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let c = Arc::clone(&calls);
+        let notify = Arc::new(tokio::sync::Notify::new());
+        let n = Arc::clone(&notify);
+
+        // The leader blocks until notified so the duplicate can join it.
+        let inner = tower::service_fn(move |_msg: InboundMessage| {
+            let c = Arc::clone(&c);
+            let n = Arc::clone(&n);
+            async move {
+                c.fetch_add(1, Ordering::SeqCst);
+                n.notified().await;
+                Ok::<Reply, ServerError>(Reply::default())
+            }
+        });
+
+        let svc = coap_coalesce_layer().layer(inner);
+        let mut svc1 = svc.clone();
+        let mut svc2 = svc.clone();
+
+        let leader = tokio::spawn(async move {
+            svc1.ready()
+                .await
+                .unwrap()
+                .call(coalesce_msg("10.0.0.1:1234", 0xBEEF))
+                .await
+        });
+        tokio::task::yield_now().await;
+        let waiter = tokio::spawn(async move {
+            svc2.ready()
+                .await
+                .unwrap()
+                .call(coalesce_msg("10.0.0.1:1234", 0xBEEF))
+                .await
+        });
+        tokio::task::yield_now().await;
+
+        notify.notify_one();
+
+        assert!(leader.await.unwrap().is_ok());
+        assert!(waiter.await.unwrap().is_ok());
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn ack_with_mid_of_pending_request_reaches_handler() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let c = Arc::clone(&calls);
+        let release = Arc::new(tokio::sync::Notify::new());
+        let r = Arc::clone(&release);
+        // Device requests block until released; ACKs return at once.
+        let inner = tower::service_fn(move |msg: InboundMessage| {
+            let c = Arc::clone(&c);
+            let r = Arc::clone(&r);
+            async move {
+                c.fetch_add(1, Ordering::SeqCst);
+                if msg.packet.header.get_type() == MessageType::Confirmable {
+                    r.notified().await;
+                }
+                Ok::<Reply, ServerError>(Reply::default())
+            }
+        });
+        let mut svc = coap_stack(inner);
+
+        let request =
+            svc.ready()
+                .await
+                .unwrap()
+                .call(message("10.0.0.1:1234", MessageType::Confirmable, 7));
+        let request = tokio::spawn(request);
+        tokio::task::yield_now().await;
+        let ack = svc.ready().await.unwrap().call(message(
+            "10.0.0.1:1234",
+            MessageType::Acknowledgement,
+            7,
+        ));
+
+        tokio::time::timeout(Duration::from_secs(1), ack)
+            .await
+            .expect("ACK must not wait for the device request")
+            .unwrap();
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        release.notify_one();
+        request.await.unwrap().unwrap();
     }
 }
