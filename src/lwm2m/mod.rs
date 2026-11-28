@@ -6,6 +6,7 @@ pub mod ack_map;
 pub mod block;
 pub mod bootstrap;
 pub mod client;
+pub mod dedup_cache;
 pub mod ipso;
 pub mod retransmit;
 pub mod server;

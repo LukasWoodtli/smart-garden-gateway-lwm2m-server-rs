@@ -25,7 +25,6 @@ use tokio::{
 };
 use tokio_util::sync::CancellationToken;
 use tower::{steer::Steer, util::BoxService, Service, ServiceBuilder, ServiceExt};
-use tower_resilience_cache::{CacheError, CacheLayer, EvictionPolicy};
 use tower_resilience_coalesce::{CoalesceError, CoalesceLayer};
 use tracing::{debug, error, info, warn};
 
@@ -44,6 +43,7 @@ use crate::{
 use super::{
     block::{block_handler_config, BlockLayer},
     content_format::SENML_CBOR,
+    dedup_cache::DedupCacheLayer,
     retransmit::ack_timeouts,
     set_tclass, token_array, AckMap, TC_ENCRYPTED, TC_PLAIN,
 };
@@ -97,12 +97,6 @@ impl From<CoalesceError<ServerError>> for ServerError {
             CoalesceError::LeaderCancelled => ServerError::CoalesceLeaderCancelled,
             CoalesceError::RecvError => ServerError::CoalesceRecv,
         }
-    }
-}
-
-impl From<CacheError<ServerError>> for ServerError {
-    fn from(e: CacheError<ServerError>) -> Self {
-        e.into_inner()
     }
 }
 
@@ -241,16 +235,9 @@ type CoapFuture = <CoapService as Service<InboundMessage>>::Future;
 pub(crate) const COAP_EXCHANGE_LIFETIME: Duration = Duration::from_secs(247);
 
 /// RFC 7252 §4.5 response cache: replays the stored response for a
-/// retransmitted (peer, MID) instead of re-running the handler. Errors are
-/// not cached; FIFO eviction drops the entries closest to expiry.
-fn coap_cache_layer() -> CacheLayer<InboundMessage, DedupKey> {
-    CacheLayer::builder()
-        .name("coap-dedup-cache")
-        .max_size(1024)
-        .ttl(COAP_EXCHANGE_LIFETIME)
-        .eviction_policy(EvictionPolicy::Fifo)
-        .key_extractor(coap_dedup_key)
-        .build()
+/// retransmitted (peer, MID) instead of re-running the handler.
+fn coap_cache_layer() -> DedupCacheLayer {
+    DedupCacheLayer::new(COAP_EXCHANGE_LIFETIME)
 }
 
 /// Singleflight per (peer, MID): a duplicate CON arriving while the original
@@ -280,7 +267,6 @@ where
     // block gets the cached reply and never touches the reassembly state.
     let requests = ServiceBuilder::new()
         .boxed()
-        .map_err(ServerError::from)
         .layer(coap_cache_layer())
         .map_err(ServerError::from)
         .layer(coap_coalesce_layer())
@@ -2217,12 +2203,6 @@ mod tests {
 
     // Cache-layer tests exercise the production layer with service_fn mocks.
 
-    #[test]
-    fn cache_error_mapping() {
-        let e: ServerError = CacheError::Inner(ServerError::Handler("x".into())).into();
-        assert!(matches!(e, ServerError::Handler(_)));
-    }
-
     #[tokio::test]
     async fn cache_hit_does_not_call_service_again() {
         let (inner, calls) = counted_service(|_| Ok(Reply::default()));
@@ -2266,12 +2246,7 @@ mod tests {
     #[tokio::test]
     async fn cache_entry_expires_after_ttl() {
         let (inner, calls) = counted_service(|_| Ok(Reply::default()));
-        let short_ttl = CacheLayer::<InboundMessage, DedupKey>::builder()
-            .max_size(16)
-            .ttl(Duration::from_millis(50))
-            .eviction_policy(EvictionPolicy::Fifo)
-            .key_extractor(coap_dedup_key)
-            .build();
+        let short_ttl = DedupCacheLayer::new(Duration::from_millis(50));
         let mut svc = short_ttl.layer(inner);
         let msg = coalesce_msg("10.0.0.1:5683", 0xFACE);
 
@@ -2739,5 +2714,26 @@ mod tests {
         let gets = security_object_reads(true).await;
 
         assert!(gets.len() < BOOTSTRAP_MAX_RETRANSMIT as usize + 1);
+    }
+
+    #[tokio::test]
+    async fn busy_device_cannot_evict_other_devices_cache_entries() {
+        let (inner, calls) = counted_service(|_| Ok(Reply::default()));
+        let mut svc = coap_stack(inner);
+        let quiet = message("10.0.0.1:5683", MessageType::Confirmable, 1);
+
+        call(&mut svc, quiet.clone()).await.unwrap();
+        for mid in 0..1100 {
+            let busy = message("10.0.0.2:5683", MessageType::Confirmable, mid);
+            call(&mut svc, busy).await.unwrap();
+        }
+        let before = calls.load(Ordering::SeqCst);
+        call(&mut svc, quiet).await.unwrap();
+
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            before,
+            "retransmission must still be answered from the cache"
+        );
     }
 }
