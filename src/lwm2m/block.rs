@@ -503,4 +503,93 @@ mod tests {
 
         assert_eq!(response_code(&resp), "2.01");
     }
+
+    /// Inner service answering every request with a large 2.05 Content.
+    #[derive(Clone)]
+    struct LargeContentService {
+        body: Vec<u8>,
+        calls: Arc<Mutex<usize>>,
+    }
+
+    impl Service<InboundMessage> for LargeContentService {
+        type Response = Reply;
+        type Error = ServerError;
+        type Future = Pin<Box<dyn Future<Output = Result<Reply, ServerError>> + Send>>;
+
+        fn poll_ready(&mut self, _cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+            Poll::Ready(Ok(()))
+        }
+
+        fn call(&mut self, msg: InboundMessage) -> Self::Future {
+            *self.calls.lock().unwrap() += 1;
+            let mut req = CoapRequest::from_packet(msg.packet, msg.addr);
+            let response = req.response.as_mut().map(|resp| {
+                resp.set_status(ResponseType::Content);
+                resp.message.payload = self.body.clone();
+                OutboundMessage {
+                    addr: msg.addr,
+                    bytes: resp.message.to_bytes().unwrap(),
+                    encrypted: true,
+                }
+            });
+            Box::pin(std::future::ready(Ok(Reply::from(response))))
+        }
+    }
+
+    fn make_get(block2: Option<BlockValue>, mid: u16) -> InboundMessage {
+        let mut msg = make_post(b"", None, mid);
+        msg.packet.header.code = MessageClass::Request(RequestType::Get);
+        if let Some(b) = block2 {
+            msg.packet.add_option_as(CoapOption::Block2, b);
+        }
+        msg
+    }
+
+    fn block2_of(resp: &OutboundMessage) -> (BlockValue, Vec<u8>) {
+        let pkt = Packet::from_bytes(&resp.bytes).unwrap();
+        let block = pkt
+            .get_first_option_as::<BlockValue>(CoapOption::Block2)
+            .expect("Block2 option")
+            .unwrap();
+        (block, pkt.payload)
+    }
+
+    #[tokio::test]
+    async fn large_response_is_served_in_block2_chunks() {
+        let body: Vec<u8> = (0..300u32).map(|i| (i % 251) as u8).collect();
+        let calls = Arc::new(Mutex::new(0));
+        let inner = LargeContentService {
+            body: body.clone(),
+            calls: Arc::clone(&calls),
+        };
+        let mut svc = BlockService::new(
+            inner,
+            BlockHandlerConfig {
+                max_total_message_size: 128,
+                cache_expiry_duration: Duration::from_secs(120),
+            },
+        );
+
+        let first = svc
+            .call(make_get(None, 50))
+            .await
+            .unwrap()
+            .response
+            .unwrap();
+        let (mut block, mut received) = block2_of(&first);
+        assert!(block.more, "first chunk must announce more");
+
+        let mut mid = 51;
+        while block.more {
+            let next = BlockValue::new(block.num as usize + 1, false, block.size()).unwrap();
+            let resp = svc.call(make_get(Some(next), mid)).await.unwrap();
+            let (b, chunk) = block2_of(&resp.response.unwrap());
+            received.extend(chunk);
+            block = b;
+            mid += 1;
+        }
+
+        assert_eq!(received, body);
+        assert_eq!(*calls.lock().unwrap(), 1, "follow-ups served from cache");
+    }
 }
