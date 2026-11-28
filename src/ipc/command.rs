@@ -43,8 +43,8 @@ pub(super) struct IpcCtx {
     pub(super) registry: DeviceRegistry,
     pub(super) ipso: SharedIpso,
     pub(super) dispatch_tx: mpsc::Sender<DispatchRequest>,
-    persistence: Arc<PersistenceStore>,
-    event_sender: EventSender,
+    pub(super) persistence: Arc<PersistenceStore>,
+    pub(super) event_sender: EventSender,
     fota_lock: Arc<tokio::sync::Mutex<()>>,
 }
 

@@ -355,6 +355,24 @@ impl DeviceRegistry {
         dev.state.clone()
     }
 
+    /// Replace the sub-state at `path`, as Python's `_overwrite_state`.
+    /// Returns the full new state, or `None` for an unknown device.
+    pub async fn overwrite_device_state(
+        &self,
+        endpoint: &str,
+        path: &str,
+        payload: serde_json::Value,
+    ) -> Option<serde_json::Value> {
+        let mut inner = self.inner.write().await;
+        let &id = inner.by_endpoint.get(endpoint)?;
+        let dev = inner.by_id.get_mut(&id)?;
+        let segments = state_path_segments(path);
+        let (new_sub_state, provided_urn) = clean_new_state(&segments, payload);
+        set_object_urn(&mut dev.state, &segments, provided_urn);
+        *sub_state_mut(&mut dev.state, &segments) = new_sub_state;
+        Some(dev.state.clone())
+    }
+
     /// Remove a device by socket address. Returns the endpoint name if found.
     /// Pending ops have their response channels fired with Timeout.
     pub async fn remove_by_addr(&self, addr: SocketAddr) -> Option<String> {
@@ -390,6 +408,62 @@ impl DeviceRegistry {
             dev.state = state;
         }
     }
+}
+
+/// Split a state path as Python's `_convert_entity_to_diffpath`: trimmed,
+/// one leading `/` removed, empty path has no segments.
+fn state_path_segments(path: &str) -> Vec<&str> {
+    let path = path.trim();
+    let path = path.strip_prefix('/').unwrap_or(path);
+    if path.is_empty() {
+        Vec::new()
+    } else {
+        path.split('/').collect()
+    }
+}
+
+/// Split `_urn` off the payload, as Python's `_get_cleaned_new_state`.
+/// Only a path with exactly one segment keeps `_urn` in the payload.
+fn clean_new_state(
+    segments: &[&str],
+    mut payload: serde_json::Value,
+) -> (serde_json::Value, Option<serde_json::Value>) {
+    let urn = match payload.as_object_mut() {
+        Some(object) if segments.len() != 1 => object.remove("_urn"),
+        _ => None,
+    };
+    (payload, urn)
+}
+
+/// Store the `_urn` on object level, as Python's `_update_urn_in_state`.
+/// Only a path longer than one segment does that.
+fn set_object_urn(
+    state: &mut serde_json::Value,
+    segments: &[&str],
+    urn: Option<serde_json::Value>,
+) {
+    if let (Some(urn), true) = (urn, segments.len() > 1) {
+        if let Some(object) = sub_state_mut(state, &segments[..1]).as_object_mut() {
+            object.insert("_urn".to_owned(), urn);
+        }
+    }
+}
+
+/// The sub-state at `segments`; missing levels are created, as Python's
+/// `_get_or_create_sub_state`.
+fn sub_state_mut<'a>(
+    state: &'a mut serde_json::Value,
+    segments: &[&str],
+) -> &'a mut serde_json::Value {
+    segments.iter().fold(state, |node, segment| {
+        if !node.is_object() {
+            *node = serde_json::Value::Object(serde_json::Map::new());
+        }
+        node.as_object_mut()
+            .unwrap()
+            .entry(*segment)
+            .or_insert_with(|| serde_json::Value::Object(serde_json::Map::new()))
+    })
 }
 
 fn json_merge(target: &mut serde_json::Value, source: serde_json::Value) {
@@ -428,5 +502,100 @@ mod tests {
 
         assert!(second > first);
         assert_eq!(devices.len(), 1);
+    }
+
+    async fn registry_with_state(state: serde_json::Value) -> DeviceRegistry {
+        let registry = DeviceRegistry::new();
+        let addr = "[::1]:5683".parse().unwrap();
+        registry
+            .register(
+                "ep".to_owned(),
+                addr,
+                60,
+                Vec::new(),
+                HashMap::new(),
+                "1.1".to_owned(),
+                "U".to_owned(),
+            )
+            .await;
+        registry.restore_device_state("ep", state).await;
+        registry
+    }
+
+    #[tokio::test]
+    async fn overwrite_replaces_sub_state_at_path() {
+        let registry = registry_with_state(
+            serde_json::json!({"testing": {"0": {"a": {"vs": "x"}, "b": {"vs": "y"}}}}),
+        )
+        .await;
+
+        let state = registry
+            .overwrite_device_state("ep", "testing/0", serde_json::json!({"a": {"vs": "z"}}))
+            .await;
+
+        assert_eq!(
+            state,
+            Some(serde_json::json!({"testing": {"0": {"a": {"vs": "z"}}}}))
+        );
+    }
+
+    #[tokio::test]
+    async fn overwrite_with_id_path_creates_number_keys() {
+        let registry = registry_with_state(serde_json::json!({})).await;
+
+        let state = registry
+            .overwrite_device_state("ep", "32765/0/1", serde_json::json!({"vs": "x"}))
+            .await
+            .unwrap();
+
+        assert_eq!(state["32765"]["0"]["1"], serde_json::json!({"vs": "x"}));
+    }
+
+    #[tokio::test]
+    async fn overwrite_moves_urn_to_object() {
+        let registry = registry_with_state(serde_json::json!({})).await;
+        let payload = serde_json::json!({"vs": "x", "_urn": "urn:a"});
+
+        let state = registry
+            .overwrite_device_state("ep", "testing/0/a", payload)
+            .await;
+
+        assert_eq!(
+            state,
+            Some(serde_json::json!(
+                {"testing": {"_urn": "urn:a", "0": {"a": {"vs": "x"}}}}
+            ))
+        );
+    }
+
+    #[tokio::test]
+    async fn overwrite_keeps_urn_in_one_segment_path() {
+        let registry = registry_with_state(serde_json::json!({})).await;
+        let payload = serde_json::json!({"_urn": "urn:a", "0": {}});
+
+        let state = registry.overwrite_device_state("ep", "/testing", payload.clone());
+
+        assert_eq!(state.await, Some(serde_json::json!({"testing": payload})));
+    }
+
+    #[tokio::test]
+    async fn overwrite_with_empty_path_replaces_state_and_drops_urn() {
+        let registry = registry_with_state(serde_json::json!({"old": {}})).await;
+        let payload = serde_json::json!({"_urn": "urn:a", "new": {}});
+
+        let state = registry.overwrite_device_state("ep", " ", payload).await;
+
+        assert_eq!(state, Some(serde_json::json!({"new": {}})));
+    }
+
+    #[tokio::test]
+    async fn overwrite_unknown_device_returns_none() {
+        let registry = DeviceRegistry::new();
+
+        let state = registry
+            .overwrite_device_state("ep", "a", serde_json::json!({}))
+            .await;
+
+        assert_eq!(state, None);
     }
 }

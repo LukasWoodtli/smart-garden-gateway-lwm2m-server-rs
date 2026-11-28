@@ -4,7 +4,12 @@
 
 //! IPC read of a device path, as Python's `OperationHandler.read`.
 
-use std::{collections::HashMap, net::SocketAddr, sync::atomic::Ordering, time::Duration};
+use std::{
+    collections::HashMap,
+    net::SocketAddr,
+    sync::{atomic::Ordering, Arc},
+    time::Duration,
+};
 
 use serde_json::{json, Value};
 use tokio::sync::oneshot;
@@ -64,7 +69,33 @@ pub async fn handle_device_read(device: &str, path: &str, ctx: &IpcCtx) -> Value
         ids,
         versions,
     };
-    read_response(&target, result, &ipso)
+    let response = read_response(&target, result, &ipso);
+    publish_read_state(device, path, &response, ctx).await;
+    response
+}
+
+/// Overwrite the device state with the payload of a successful read, persist
+/// it and publish it, as Python's `publish_last_known_state_update`.
+async fn publish_read_state(device: &str, path: &str, response: &Value, ctx: &IpcCtx) {
+    if response["success"] != true {
+        return;
+    }
+    let Some(payload) = response.get("payload") else {
+        return;
+    };
+    let state = ctx
+        .registry
+        .overwrite_device_state(device, path, payload.clone())
+        .await;
+    if let Some(state) = state {
+        let persistence = Arc::clone(&ctx.persistence);
+        let endpoint = device.to_owned();
+        let _ =
+            tokio::task::spawn_blocking(move || persistence.save_device_state(&endpoint, &state))
+                .await;
+    }
+    ctx.event_sender
+        .send_overwrite(device, path, payload.clone());
 }
 
 /// Resolve an ID path (`32765/0/1`) or a name path (`testing/0/string_single`)
