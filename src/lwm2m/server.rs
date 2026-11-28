@@ -44,6 +44,7 @@ use crate::{
 use super::{
     block::{block_handler_config, BlockLayer},
     content_format::SENML_CBOR,
+    retransmit::ack_timeouts,
     set_tclass, token_array, AckMap, TC_ENCRYPTED, TC_PLAIN,
 };
 
@@ -58,9 +59,8 @@ const MAX_PACKET: usize = 1500;
 /// Upper bound for packets handled at the same time. When it is reached, the
 /// receive loop waits, so a burst cannot spawn an unbounded number of tasks.
 const MAX_CONCURRENT_PACKETS: usize = 64;
-/// RFC 7252 retransmit defaults: up to 4 re-sends, 2 s initial backoff.
-const MAX_RETRANSMIT: u8 = 4;
-const ACK_TIMEOUT_SECS: u64 = 2;
+/// Retransmissions per bootstrap write step.
+const BOOTSTRAP_MAX_RETRANSMIT: u32 = 4;
 
 /// A CoAP message received from a device. The datagram is parsed once, in
 /// the receive loop.
@@ -1504,7 +1504,8 @@ async fn bootstrap_write_phase(
     Ok(())
 }
 
-/// Send a CON request and wait for the ACK, retransmitting up to MAX_RETRANSMIT times.
+/// Send a CON request and wait for the ACK, retransmitting up to
+/// BOOTSTRAP_MAX_RETRANSMIT times.
 async fn send_con_write_step(
     socket: &UdpSocket,
     bytes: &[u8],
@@ -1513,9 +1514,7 @@ async fn send_con_write_step(
     registry: &BootstrapRegistry,
 ) -> Result<()> {
     let mut rx = registry.register_write_ack(token).await;
-    let mut delay = Duration::from_secs(ACK_TIMEOUT_SECS);
-
-    for attempt in 0..=MAX_RETRANSMIT {
+    for (attempt, ack_timeout) in ack_timeouts(BOOTSTRAP_MAX_RETRANSMIT).enumerate() {
         if attempt > 0 {
             tracing::debug!(attempt, %addr, "Bootstrap write: retransmitting");
         }
@@ -1529,9 +1528,7 @@ async fn send_con_write_step(
                     _ => Err(crate::error::Error::Coap("bootstrap write op rejected (RST)".into())),
                 };
             }
-            _ = tokio::time::sleep(delay) => {
-                delay = (delay * 2).min(Duration::from_secs(32));
-            }
+            _ = tokio::time::sleep(ack_timeout) => {}
         }
     }
 
