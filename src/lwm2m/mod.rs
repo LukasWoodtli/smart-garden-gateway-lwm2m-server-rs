@@ -67,11 +67,23 @@ pub(super) fn response_type_to_class_detail(status: coap_lite::ResponseType) -> 
     }
 }
 
+fn response_content_format(packet: &Packet) -> Option<u16> {
+    let value = packet
+        .get_option(coap_lite::CoapOption::ContentFormat)?
+        .front()?;
+    Some(value.iter().fold(0u16, |acc, b| (acc << 8) | u16::from(*b)))
+}
+
 pub(super) fn coap_response_to_result(packet: &Packet) -> crate::model::LwM2mResult {
     match packet.header.code {
         coap_lite::MessageClass::Response(status) => {
             let (class, detail) = response_type_to_class_detail(status);
-            if class == 2 {
+            if status == coap_lite::ResponseType::Content {
+                Ok(ResourceValue::Content {
+                    content_format: response_content_format(packet),
+                    payload: packet.payload.clone(),
+                })
+            } else if class == 2 {
                 Ok(ResourceValue::CoapResponse { class, detail })
             } else {
                 Err(LwM2mError::CoapError { class, detail })
@@ -225,4 +237,51 @@ pub(super) fn encode_content_format(cf: u16) -> Vec<u8> {
 /// `3034F8319C00754000000097`            → `3034F8319C00754000000097`
 pub fn sgtin_from_ep(ep: &str) -> &str {
     ep.rfind(':').map(|i| &ep[i + 1..]).unwrap_or(ep)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use coap_lite::{CoapOption, MessageClass, ResponseType};
+
+    fn response(status: ResponseType) -> Packet {
+        let mut packet = Packet::new();
+        packet.header.code = MessageClass::Response(status);
+        packet
+    }
+
+    #[test]
+    fn content_response_carries_payload_and_format() {
+        let mut packet = response(ResponseType::Content);
+        packet.add_option(CoapOption::ContentFormat, encode_content_format(112));
+        packet.payload = vec![0x80];
+        assert!(matches!(
+            coap_response_to_result(&packet),
+            Ok(ResourceValue::Content { content_format: Some(112), payload }) if payload == vec![0x80]
+        ));
+    }
+
+    #[test]
+    fn content_response_without_format_has_none() {
+        let mut packet = response(ResponseType::Content);
+        packet.payload = vec![1];
+        assert!(matches!(
+            coap_response_to_result(&packet),
+            Ok(ResourceValue::Content {
+                content_format: None,
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn changed_response_stays_coap_response() {
+        assert!(matches!(
+            coap_response_to_result(&response(ResponseType::Changed)),
+            Ok(ResourceValue::CoapResponse {
+                class: 2,
+                detail: 4
+            })
+        ));
+    }
 }

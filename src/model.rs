@@ -35,10 +35,10 @@ impl ResourcePath {
 // ── LWM2M commands & results ─────────────────────────────────────────────────
 
 #[derive(Debug, Clone)]
-#[allow(dead_code)]
 pub enum LwM2mCommand {
     Read {
-        path: ResourcePath,
+        /// 1 to 3 IDs: object, instance, resource.
+        path: Vec<u16>,
     },
     Write {
         path: ResourcePath,
@@ -55,7 +55,27 @@ pub enum LwM2mCommand {
 #[serde(rename_all = "camelCase")]
 pub enum ResourceValue {
     Text(String),
-    CoapResponse { class: u8, detail: u8 },
+    CoapResponse {
+        class: u8,
+        detail: u8,
+    },
+    /// Payload of a 2.05 Content response.
+    Content {
+        content_format: Option<u16>,
+        payload: Vec<u8>,
+    },
+}
+
+impl ResourceValue {
+    /// CoAP class/detail of a write or execute reply. A 2.05 Content reply
+    /// counts as `(2, 5)`; values without a CoAP status give `None`.
+    pub fn coap_status(&self) -> Option<(u8, u8)> {
+        match self {
+            Self::CoapResponse { class, detail } => Some((*class, *detail)),
+            Self::Content { .. } => Some((2, 5)),
+            Self::Text(_) => None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -187,5 +207,29 @@ impl Device {
     pub fn is_expired(&self, grace_secs: u32) -> bool {
         let total = self.lifetime as u64 + grace_secs as u64;
         self.last_registered_at.elapsed().as_secs() > total
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn content_reply_counts_as_coap_status_2_05() {
+        let content = ResourceValue::Content {
+            content_format: None,
+            payload: vec![],
+        };
+        assert_eq!(content.coap_status(), Some((2, 5)));
+    }
+
+    #[test]
+    fn coap_response_keeps_its_status() {
+        let changed = ResourceValue::CoapResponse {
+            class: 2,
+            detail: 4,
+        };
+        assert_eq!(changed.coap_status(), Some((2, 4)));
+        assert_eq!(ResourceValue::Text("x".into()).coap_status(), None);
     }
 }
