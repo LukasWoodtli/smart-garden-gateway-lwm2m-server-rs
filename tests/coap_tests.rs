@@ -494,7 +494,7 @@ async fn coap_block_write_completes_through_server_stack() {
     use coap_lite::block_handler::BlockValue;
     use lwm2mserver_rs::{
         lwm2m::server::DispatchRequest,
-        model::{LwM2mCommand, PendingOperation, ResourcePath},
+        model::{LwM2mCommand, PendingOperation},
     };
 
     let gw = common::TestGateway::start().await;
@@ -512,7 +512,7 @@ async fn coap_block_write_completes_through_server_stack() {
     let image = vec![0x5A; 1200];
     let (response_tx, response_rx) = tokio::sync::oneshot::channel();
     let write = LwM2mCommand::Write {
-        path: ResourcePath {
+        path: lwm2mserver_rs::model::ResourcePath {
             object_id: 5,
             instance_id: 0,
             resource_id: 0,
@@ -574,18 +574,14 @@ async fn coap_block_write_completes_through_server_stack() {
 async fn coap_separate_response_completes_read() {
     use lwm2mserver_rs::{
         lwm2m::server::DispatchRequest,
-        model::{LwM2mCommand, PendingOperation, ResourcePath},
+        model::{LwM2mCommand, PendingOperation},
     };
 
     let gw = common::TestGateway::start().await;
     let device = UdpSocket::bind("[::1]:0").await.unwrap();
     let (response_tx, response_rx) = tokio::sync::oneshot::channel();
     let read = LwM2mCommand::Read {
-        path: ResourcePath {
-            object_id: 3,
-            instance_id: 0,
-            resource_id: 0,
-        },
+        path: vec![3, 0, 0],
     };
     gw.dispatch_tx
         .send(DispatchRequest {
@@ -630,24 +626,20 @@ async fn coap_separate_response_completes_read() {
 
 /// RFC 7959 Block2 on the client through the full server: a large read
 /// response arrives in three blocks, requested one after another, and the
-/// operation completes. (Read results carry only the response code.)
+/// operation completes with the reassembled payload.
 #[tokio::test]
 async fn coap_block2_read_is_reassembled() {
     use coap_lite::block_handler::BlockValue;
     use lwm2mserver_rs::{
         lwm2m::server::DispatchRequest,
-        model::{LwM2mCommand, PendingOperation, ResourcePath, ResourceValue},
+        model::{LwM2mCommand, PendingOperation, ResourceValue},
     };
 
     let gw = common::TestGateway::start().await;
     let device = UdpSocket::bind("[::1]:0").await.unwrap();
     let (response_tx, response_rx) = tokio::sync::oneshot::channel();
     let read = LwM2mCommand::Read {
-        path: ResourcePath {
-            object_id: 3,
-            instance_id: 0,
-            resource_id: 0,
-        },
+        path: vec![3, 0, 0],
     };
     gw.dispatch_tx
         .send(DispatchRequest {
@@ -688,10 +680,7 @@ async fn coap_block2_read_is_reassembled() {
     assert!(
         matches!(
             result,
-            Ok(ResourceValue::CoapResponse {
-                class: 2,
-                detail: 5
-            })
+            Ok(ResourceValue::Content { ref payload, .. }) if payload == body.as_bytes()
         ),
         "unexpected read result: {result:?}"
     );

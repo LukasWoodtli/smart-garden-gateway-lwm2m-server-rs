@@ -295,7 +295,10 @@ async fn dispatch_and_await(
 
     let (obj_id, inst_id, res_id, dev_id) = (r.obj_id, r.inst_id, r.res_id, r.dev_id);
     match tokio::time::timeout(Duration::from_secs(30), response_rx).await {
-        Ok(Ok(Ok(ResourceValue::CoapResponse { class, detail }))) => {
+        Ok(Ok(Ok(value))) => {
+            let Some((class, detail)) = value.coap_status() else {
+                return serde_json::json!({"success": false});
+            };
             let code = (class as u16) * 32 + detail as u16;
             let name = coap_status_name(class, detail);
             let verb = if op_name == "execute" {
@@ -340,7 +343,6 @@ async fn dispatch_and_await(
             warn!(device, path, activity = "control", "IPC {op_name}: timeout");
             serde_json::json!({"success": false})
         }
-        Ok(Ok(Ok(_))) => serde_json::json!({"success": false}),
     }
 }
 
@@ -402,7 +404,7 @@ async fn handle_exclusion(device: &str, ctx: &IpcCtx) -> serde_json::Value {
 
             if sent {
                 match tokio::time::timeout(Duration::from_secs(30), response_rx).await {
-                    Ok(Ok(Ok(ResourceValue::CoapResponse { class: 2, .. }))) => None,
+                    Ok(Ok(Ok(value))) if is_success(&value) => None,
                     Err(_) => Some("device_timeout"),
                     _ => Some("device_failure"),
                 }
@@ -458,6 +460,10 @@ fn execute_args(payload: &serde_json::Value) -> Option<Vec<u8>> {
 
 /// Send a single (non-block-wise) Write to the firmware_update/0/package resource.
 /// Used for both the flush byte (`[0x00]`) and small payloads.
+fn is_success(value: &ResourceValue) -> bool {
+    matches!(value.coap_status(), Some((2, _)))
+}
+
 async fn send_fota_single(
     addr: std::net::SocketAddr,
     dev_id: crate::model::DeviceId,
@@ -487,7 +493,8 @@ async fn send_fota_single(
         return serde_json::json!({"success": false});
     }
     let result = match tokio::time::timeout(Duration::from_secs(30), response_rx).await {
-        Ok(Ok(Ok(ResourceValue::CoapResponse { class: 2, detail }))) => {
+        Ok(Ok(Ok(value))) if is_success(&value) => {
+            let detail = value.coap_status().map_or(0, |(_, detail)| detail);
             serde_json::json!({
                 "metadata": {
                     "lwm2m_client_id": dev_id,
@@ -618,7 +625,7 @@ async fn handle_fota_write(
     tokio::spawn(async move {
         let _guard = lock_guard;
         match tokio::time::timeout(Duration::from_secs(600), response_rx).await {
-            Ok(Ok(Ok(ResourceValue::CoapResponse { class: 2, .. }))) => {
+            Ok(Ok(Ok(value))) if is_success(&value) => {
                 info!(device = %device_ep, activity = "fota", "Firmware upload completed");
                 event_sender.send_fota_result(&device_ep, op_id, true);
             }

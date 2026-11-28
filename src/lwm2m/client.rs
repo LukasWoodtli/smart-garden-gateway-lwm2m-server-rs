@@ -748,7 +748,13 @@ fn build_request(command: &LwM2mCommand, token: [u8; 8]) -> Result<Packet> {
     match command {
         LwM2mCommand::Read { path } => {
             packet.header.code = MessageClass::Request(Method::Get);
-            add_uri_path(&mut packet, &path.as_uri_path());
+            for id in path {
+                packet.add_option(CoapOption::UriPath, id.to_string().into_bytes());
+            }
+            packet.add_option(
+                CoapOption::Accept,
+                super::encode_content_format(super::content_format::SENML_CBOR),
+            );
         }
         LwM2mCommand::Write {
             path,
@@ -798,6 +804,23 @@ mod tests {
     use std::sync::Mutex as StdMutex;
 
     const TOKEN: [u8; 8] = [0x2A, 0, 0, 0, 0, 0, 0, 0];
+
+    #[test]
+    fn read_request_has_path_and_accept() {
+        let read = LwM2mCommand::Read {
+            path: vec![32765, 0],
+        };
+        let packet = build_request(&read, TOKEN).unwrap();
+        let segments: Vec<_> = packet
+            .get_option(CoapOption::UriPath)
+            .unwrap()
+            .iter()
+            .map(|s| String::from_utf8(s.clone()).unwrap())
+            .collect();
+        assert_eq!(segments, ["32765", "0"]);
+        let accept = packet.get_option(CoapOption::Accept).unwrap();
+        assert_eq!(accept.front().unwrap(), &vec![112]);
+    }
 
     fn put_packet(payload: &[u8]) -> Packet {
         let mut packet = Packet::new();
@@ -1462,11 +1485,7 @@ mod tests {
     fn read_op(id: u32) -> PendingOperation {
         let (response_tx, _) = oneshot::channel();
         let read = LwM2mCommand::Read {
-            path: crate::model::ResourcePath {
-                object_id: 3,
-                instance_id: 0,
-                resource_id: id as u16,
-            },
+            path: vec![3, 0, id as u16],
         };
         PendingOperation::new(id, read, response_tx)
     }
