@@ -253,6 +253,31 @@ the standard value keys.
 Supported payload keys: `vs` (string), `vi` (integer), `vf` (float), `vb`
 (boolean), `vt` (time/integer), `vo` (opaque/base64).
 
+#### Read a device resource
+
+Sends a CoAP Read to the device. `path` is a name path
+(`<object>/<instance>/<resource>`) or an ID path (`32765/0/1`). It can stop at
+the instance or the object. The entity has no `service` field.
+
+```json
+[{"op":"read","entity":{"device":"<sgtin>","path":"<object>/<instance>/<resource>"}}]
+```
+
+Response on success:
+
+```json
+[{"success":true,"payload":{"vs":"a","ts":1234567890},"metadata":{"lwm2m_client_id":1,"lwm2m_uri":[32765,0,1],"lwm2m_response":"CONTENT","lwm2m_response_code":69}}]
+```
+
+`success` is `true` only for a 2.05 reply. The `payload` is the reply, cut down
+to the requested path. A reply that is not SenML+CBOR has no `payload`. If the
+device is unknown, the path is wrong, or the device does not answer, the
+response has `success` set to `false`. It then holds a text in `payload.vs`
+and `{"error_source":"lwm2mserver"}` as `metadata`.
+
+After a successful read, the server overwrites the device state at the
+requested path and sends an `overwrite` event (see below).
+
 ---
 
 ### Event socket — `/tmp/lwm2mserver-event.ipc`
@@ -288,23 +313,48 @@ both `inclusion_started` and `inclusion_completed` set to `true` is emitted.
 Emitted when a registered device pushes a `/dp` (data push) payload. Object and
 resource names come from the IPSO XML definitions loaded via
 `--ipso-directories`. Each resource value uses a type-tagged key (`vi` integer,
-`vf` float, `vs` string, `vb` boolean, `vt` time, `vo` opaque/base64; arrays use
-`ai`, `af`, `as`, `ab`, `ao`).
+`vf` float, `vs` string, `vb` boolean, `vt` time, `vo` opaque/base64, `vl`
+object link; arrays use `ai`, `af`, `as`, `ab`, `ao`, `at`, `al`). The key
+comes from the IPSO type of the resource. The server skips resource instances
+with an ID of 1024 or more.
+
+As in the Python server, `entity.path` and `payload` follow the pushed data.
+The server looks at the containers that hold the values: the instance for
+single resources, the resource for the instances of a multi-instance resource.
+
+- One container gives its path. Single resources of one instance give the
+  instance path (`device/0`). One multi-instance resource gives the resource
+  path (`device/0/error_code`).
+- More containers in one object give the object path (`device`).
+- Containers in more objects give the root path (`""`).
+
+Example for single resources of one instance:
 
 ```json
 [{
   "op": "update",
-  "entity": {"device": "<sgtin>", "path": ""},
+  "entity": {"device": "<sgtin>", "path": "device/0"},
   "payload": {
-    "device": {
-      "_urn": "urn:oma:lwm2m:oma:3",
-      "0": {
-        "manufacturer":     {"vs": "ACME",  "ts": 1234567890},
-        "firmware_version": {"vs": "1.2.3", "ts": 1234567890},
-        "error_code":       {"ai": [0],     "ts": 1234567890}
-      }
-    }
+    "_urn": "urn:oma:lwm2m:oma:3",
+    "manufacturer":     {"vs": "ACME",  "ts": 1234567890},
+    "firmware_version": {"vs": "1.2.3", "ts": 1234567890}
   },
+  "metadata": {"source": "lwm2mserver", "sequence": <n>}
+}]
+```
+
+#### Device read event
+
+Emitted after a successful device read (see "Read a device resource"). It has
+the op `overwrite`. The `entity.path` is the path as the request wrote it. The
+`payload` is the payload of the read response. The server replaces the device
+state at this path with the payload.
+
+```json
+[{
+  "op": "overwrite",
+  "entity": {"device": "<sgtin>", "path": "device/0/manufacturer"},
+  "payload": {"vs": "ACME", "ts": 1234567890},
   "metadata": {"source": "lwm2mserver", "sequence": <n>}
 }]
 ```
@@ -586,7 +636,7 @@ src/
 │                       place_in_flight()       — moves a sent op to in-flight map
 │                       complete_in_flight()    — removes op when CoAP ACK arrives
 │                       expire_stale()          — purges devices past lifetime + grace
-│                       merge_device_state_by_addr() — deep-merges /dp IPSO state
+│                       update_device_state()   — patches /dp IPSO state at a path
 │
 ├── housekeeping.rs   60-second interval task:
 │                       • Expire stale device registrations (lifetime + 30 s grace)

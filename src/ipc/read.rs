@@ -4,12 +4,7 @@
 
 //! IPC read of a device path, as Python's `OperationHandler.read`.
 
-use std::{
-    collections::HashMap,
-    net::SocketAddr,
-    sync::{atomic::Ordering, Arc},
-    time::Duration,
-};
+use std::{collections::HashMap, net::SocketAddr, sync::atomic::Ordering, time::Duration};
 
 use serde_json::{json, Value};
 use tokio::sync::oneshot;
@@ -20,7 +15,12 @@ use crate::{
         command::{coap_status_name, IpcCtx, NEXT_OP_ID},
         event::unix_ts,
     },
-    lwm2m::{content_format::SENML_CBOR, ipso::IpsoModel, senml, server::DispatchRequest},
+    lwm2m::{
+        content_format::SENML_CBOR,
+        ipso::IpsoModel,
+        senml,
+        server::{spawn_device_state_save, DispatchRequest},
+    },
     model::{DeviceId, LwM2mCommand, LwM2mError, LwM2mResult, PendingOperation, ResourceValue},
 };
 
@@ -74,8 +74,9 @@ pub async fn handle_device_read(device: &str, path: &str, ctx: &IpcCtx) -> Value
     response
 }
 
-/// Overwrite the device state with the payload of a successful read, persist
-/// it and publish it, as Python's `publish_last_known_state_update`.
+/// Overwrite the device state with the payload of a successful read, publish
+/// it and persist it in the background, as Python's
+/// `publish_last_known_state_update`.
 async fn publish_read_state(device: &str, path: &str, response: &Value, ctx: &IpcCtx) {
     if response["success"] != true {
         return;
@@ -87,15 +88,11 @@ async fn publish_read_state(device: &str, path: &str, response: &Value, ctx: &Ip
         .registry
         .overwrite_device_state(device, path, payload.clone())
         .await;
-    if let Some(state) = state {
-        let persistence = Arc::clone(&ctx.persistence);
-        let endpoint = device.to_owned();
-        let _ =
-            tokio::task::spawn_blocking(move || persistence.save_device_state(&endpoint, &state))
-                .await;
-    }
     ctx.event_sender
         .send_overwrite(device, path, payload.clone());
+    if let Some(state) = state {
+        spawn_device_state_save(&ctx.persistence, device, state);
+    }
 }
 
 /// Resolve an ID path (`32765/0/1`) or a name path (`testing/0/string_single`)

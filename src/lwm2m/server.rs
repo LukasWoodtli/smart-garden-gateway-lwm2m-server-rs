@@ -34,7 +34,7 @@ use crate::{
     lwm2m::{
         bootstrap::{self, BootstrapRegistry},
         ipso::{IpsoModel, SharedIpso},
-        senml::decode_senml,
+        senml::{content_paths, decode_senml, event_path, extract_payload_at_path, name_path},
     },
     model::{LwM2mCommand, PendingOperation, FACTORY_RESET_PATH},
     persistence::{spawn_registry_save, PersistenceStore},
@@ -1133,60 +1133,79 @@ async fn handle_dp(
         .await
         .unwrap_or_default();
 
-    match decode_senml(&packet.payload, ipso, &obj_versions, unix_ts()) {
-        Some(payload) => {
-            if let Some(objs) = payload.as_object() {
-                let instances: Vec<String> = objs
-                    .iter()
-                    .flat_map(|(obj, insts)| {
-                        insts
-                            .as_object()
-                            .map(|m| {
-                                m.keys()
-                                    .filter(|k| *k != "_urn")
-                                    .map(|inst| format!("{obj}/{inst}"))
-                                    .collect::<Vec<_>>()
-                            })
-                            .unwrap_or_default()
-                    })
-                    .collect();
-                info!(device = %endpoint, activity = "state", "Reported object instance(s): {}", instances.join(", "));
-                for (obj, insts) in objs {
-                    if let Some(inst_map) = insts.as_object() {
-                        for (inst, resources) in inst_map {
-                            if inst == "_urn" {
-                                continue;
-                            }
-                            if let Some(res_map) = resources.as_object() {
-                                for (res, val) in res_map {
-                                    if res == "_urn" {
-                                        continue;
-                                    }
-                                    let formatted = format_resource_value(val);
-                                    info!(device = %endpoint, activity = "state", "Reported resource {obj}/{inst}/{res} as {formatted}");
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-            let state = registry
-                .merge_device_state_by_addr(addr, payload.clone())
-                .await;
-            event_sender.send_device_data(&endpoint, payload);
-            let ps = Arc::clone(persistence);
-            let ep = endpoint.clone();
-            tokio::spawn(async move {
-                let _ =
-                    tokio::task::spawn_blocking(move || ps.save_device_state(&ep, &state)).await;
-            });
-        }
-        None => {
-            warn!(%addr, device = %endpoint, activity = "state", "No known objects in /dp payload")
-        }
+    let Some(payload) = decode_senml(&packet.payload, ipso, &obj_versions, unix_ts()) else {
+        warn!(%addr, device = %endpoint, activity = "state", "No known objects in /dp payload");
+        return Ok(Some(response));
+    };
+    log_reported_values(&endpoint, &payload);
+
+    let id_path = event_path(&content_paths(&packet.payload));
+    let Some(payload) = extract_payload_at_path(payload, &id_path) else {
+        warn!(device = %endpoint, activity = "state", "No payload at /dp path {id_path:?}");
+        return Ok(Some(response));
+    };
+    let path = name_path(&id_path, ipso, &obj_versions);
+    let state = registry
+        .update_device_state(&endpoint, &path, payload.clone())
+        .await;
+    event_sender.send_device_data(&endpoint, &path, payload);
+    if let Some(state) = state {
+        spawn_device_state_save(persistence, &endpoint, state);
     }
 
     Ok(Some(response))
+}
+
+/// Log the reported object instances and resources of a decoded /dp payload.
+fn log_reported_values(endpoint: &str, payload: &serde_json::Value) {
+    let Some(objs) = payload.as_object() else {
+        return;
+    };
+    let instances: Vec<String> = objs
+        .iter()
+        .flat_map(|(obj, insts)| {
+            insts
+                .as_object()
+                .map(|m| {
+                    m.keys()
+                        .filter(|k| *k != "_urn")
+                        .map(|inst| format!("{obj}/{inst}"))
+                        .collect::<Vec<_>>()
+                })
+                .unwrap_or_default()
+        })
+        .collect();
+    info!(device = %endpoint, activity = "state", "Reported object instance(s): {}", instances.join(", "));
+    for (obj, insts) in objs {
+        if let Some(inst_map) = insts.as_object() {
+            for (inst, resources) in inst_map {
+                if inst == "_urn" {
+                    continue;
+                }
+                if let Some(res_map) = resources.as_object() {
+                    for (res, val) in res_map {
+                        if res == "_urn" {
+                            continue;
+                        }
+                        let formatted = format_resource_value(val);
+                        info!(device = %endpoint, activity = "state", "Reported resource {obj}/{inst}/{res} as {formatted}");
+                    }
+                }
+            }
+        }
+    }
+}
+
+pub(crate) fn spawn_device_state_save(
+    persistence: &Arc<PersistenceStore>,
+    endpoint: &str,
+    state: serde_json::Value,
+) {
+    let ps = Arc::clone(persistence);
+    let ep = endpoint.to_owned();
+    tokio::spawn(async move {
+        let _ = tokio::task::spawn_blocking(move || ps.save_device_state(&ep, &state)).await;
+    });
 }
 
 // ── Bootstrap write phase ─────────────────────────────────────────────────────

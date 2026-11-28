@@ -69,12 +69,12 @@ impl EventSender {
         self.broadcast(msg);
     }
 
-    /// Emit a `device/<endpoint>` update event carrying the IPSO-translated /dp payload.
-    pub fn send_device_data(&self, endpoint: &str, payload: serde_json::Value) {
+    /// Emit an update event with the IPSO-translated /dp payload at `path`.
+    pub fn send_device_data(&self, endpoint: &str, path: &str, payload: serde_json::Value) {
         let seq = self.seq.fetch_add(1, Ordering::Relaxed);
         let msg = serde_json::json!([{
             "op": "update",
-            "entity": {"device": endpoint, "path": ""},
+            "entity": {"device": endpoint, "path": path},
             "payload": payload,
             "metadata": {"source": "lwm2mserver", "sequence": seq}
         }]);
