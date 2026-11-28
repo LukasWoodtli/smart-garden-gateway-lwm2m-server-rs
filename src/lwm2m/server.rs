@@ -442,8 +442,17 @@ async fn handle_packet(packet: Packet, addr: SocketAddr, ctx: &ServerCtx) -> Res
             MessageClass::Request(Method::Delete) => {
                 return handle_delete(packet, addr, ctx).await.map(Reply::from);
             }
+            // CoAP ping (RFC 7252 §4.3): an empty CON is answered with RST.
+            MessageClass::Empty if packet.header.get_type() == MessageType::Confirmable => {
+                return Ok(Some(reset_message(&packet, addr, ctx).await?).into());
+            }
+            MessageClass::Request(other) => {
+                warn!(%addr, ?other, "Unsupported CoAP request method");
+                let response = encrypted_response(addr, &packet, Status::MethodNotAllowed, None)?;
+                return Ok(Some(response).into());
+            }
             other => {
-                warn!(%addr, ?other, "Unexpected CoAP request method");
+                warn!(%addr, ?other, "Unexpected CoAP message from device");
             }
         },
         // Device acknowledging one of our downlink requests.
@@ -692,6 +701,26 @@ async fn send_encrypted_packet(socket: &UdpSocket, bytes: &[u8], addr: SocketAdd
     set_tclass(socket, TC_ENCRYPTED);
     socket.send_to(bytes, addr).await?;
     Ok(())
+}
+
+/// Build an RST for `message`. A registered device is past bootstrap, so its
+/// RST is encrypted.
+async fn reset_message(
+    message: &Packet,
+    addr: SocketAddr,
+    ctx: &ServerCtx,
+) -> Result<OutboundMessage> {
+    let mut reset = Packet::new();
+    reset.header.set_type(MessageType::Reset);
+    reset.header.code = MessageClass::Empty;
+    reset.header.message_id = message.header.message_id;
+    Ok(OutboundMessage {
+        addr,
+        bytes: reset
+            .to_bytes()
+            .map_err(|e| crate::error::Error::Coap(format!("{e:?}")))?,
+        encrypted: ctx.registry.endpoint_by_addr(addr).await.is_some(),
+    })
 }
 
 /// Build a response to `request` that is sent with MAC-layer encryption.
@@ -2189,6 +2218,51 @@ mod tests {
         let mut ack = message("10.0.0.1:5683", MessageType::Acknowledgement, 1).packet;
         ack.header.code = MessageClass::Response(Status::Changed);
         assert!(internal_error_reply(&ack, peer()).is_none());
+    }
+
+    #[tokio::test]
+    async fn unsupported_method_is_answered_with_method_not_allowed() {
+        let (ctx, _tmp, _rx) = test_ctx().await;
+        let mut service = MessageHandler::new(ctx);
+        let mut get = registration_packet(0x0040);
+        get.header.code = MessageClass::Request(Method::Get);
+
+        let reply = service
+            .call(InboundMessage {
+                addr: peer(),
+                packet: get,
+            })
+            .await
+            .unwrap();
+
+        let pkt = Packet::from_bytes(&reply.response.unwrap().bytes).unwrap();
+        assert_eq!(
+            pkt.header.code,
+            MessageClass::Response(Status::MethodNotAllowed)
+        );
+    }
+
+    #[tokio::test]
+    async fn ping_is_answered_with_reset() {
+        let (ctx, _tmp, _rx) = test_ctx().await;
+        let mut service = MessageHandler::new(ctx);
+        let mut ping = Packet::new();
+        ping.header.set_type(MessageType::Confirmable);
+        ping.header.code = MessageClass::Empty;
+        ping.header.message_id = 0x0041;
+
+        let reply = service
+            .call(InboundMessage {
+                addr: peer(),
+                packet: ping,
+            })
+            .await
+            .unwrap();
+
+        let pkt = Packet::from_bytes(&reply.response.unwrap().bytes).unwrap();
+        assert_eq!(pkt.header.get_type(), MessageType::Reset);
+        assert_eq!(pkt.header.message_id, 0x0041);
+        assert_eq!(pkt.header.code, MessageClass::Empty);
     }
 
     const EXCHANGE_MID: u16 = 7;
