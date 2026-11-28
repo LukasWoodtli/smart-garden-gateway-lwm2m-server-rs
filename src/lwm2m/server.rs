@@ -59,7 +59,7 @@ const MAX_PACKET: usize = 1500;
 /// Upper bound for packets handled at the same time. When it is reached, the
 /// receive loop waits, so a burst cannot spawn an unbounded number of tasks.
 const MAX_CONCURRENT_PACKETS: usize = 64;
-/// Retransmissions per bootstrap write step.
+/// Retransmissions per bootstrap request (GET /0/0 and each write step).
 const BOOTSTRAP_MAX_RETRANSMIT: u32 = 4;
 
 /// A CoAP message received from a device. The datagram is parsed once, in
@@ -774,11 +774,12 @@ async fn handle_bootstrap(
 
         // A follow-up, so the delay does not hold a handler slot.
         let socket = socket.clone();
+        let registry = bootstrap_registry.clone();
         let read = async move {
             // Device needs 0.5–3 s after sending /bs to open its receive socket.
             let delay_ms = 500 + rand_core::OsRng.next_u32() % 2501;
             tokio::time::sleep(Duration::from_millis(delay_ms as u64)).await;
-            match read_security_object(&socket, addr, token, mid).await {
+            match read_security_object(&socket, &registry, addr, token, mid).await {
                 Ok(()) => {
                     info!(device = %endpoint, activity = "inclusion", "Bootstrap read security object")
                 }
@@ -799,9 +800,12 @@ pub(super) fn is_bootstrap_request(packet: &Packet) -> bool {
     uri_path(packet).trim_start_matches('/') == BS_PATH
 }
 
-/// Sends GET /0/0 (the device's security object) in the bootstrap phase.
+/// Sends GET /0/0 (the device's security object) in the bootstrap phase and
+/// retransmits it until the device answers. The ACK handler completes the
+/// session.
 async fn read_security_object(
     socket: &UdpSocket,
+    registry: &BootstrapRegistry,
     addr: SocketAddr,
     token: [u8; 8],
     mid: u16,
@@ -817,7 +821,14 @@ async fn read_security_object(
     let bytes = get
         .to_bytes()
         .map_err(|e| crate::error::Error::Coap(format!("{e:?}")))?;
-    send_bootstrap_packet(socket, &bytes, addr).await
+    for ack_timeout in ack_timeouts(BOOTSTRAP_MAX_RETRANSMIT) {
+        if !registry.is_pending(&token).await {
+            return Ok(());
+        }
+        send_bootstrap_packet(socket, &bytes, addr).await?;
+        tokio::time::sleep(ack_timeout).await;
+    }
+    Ok(())
 }
 
 fn make_response_bytes(
@@ -2652,5 +2663,58 @@ mod tests {
             .unwrap();
         let get = Packet::from_bytes(&buf[..len]).unwrap();
         assert_eq!(get.header.code, MessageClass::Request(Method::Get));
+    }
+
+    /// Runs the bootstrap of a device without cached certificate and returns
+    /// all GET /0/0 datagrams the device got.
+    async fn security_object_reads(answer_first: bool) -> Vec<Packet> {
+        let (ctx, _tmp, _rx) = test_ctx().await;
+        let bootstrap_registry = ctx.bootstrap_registry.clone();
+        let device = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let mut service = MessageHandler::new(ctx);
+        let reply = service
+            .call(InboundMessage {
+                addr: device.local_addr().unwrap(),
+                packet: bootstrap_packet("new-device", 0x0023),
+            })
+            .await
+            .unwrap();
+        let reads = tokio::spawn(reply.take_follow_up().unwrap());
+
+        let mut buf = [0u8; MAX_PACKET];
+        let mut gets = Vec::new();
+        if answer_first {
+            let (len, _) = device.recv_from(&mut buf).await.unwrap();
+            let get = Packet::from_bytes(&buf[..len]).unwrap();
+            bootstrap_registry
+                .complete(&token_array(get.get_token()), Vec::new())
+                .await;
+            gets.push(get);
+        }
+        reads.await.unwrap();
+        // Drain with real time: paused time plus socket IO races.
+        tokio::time::resume();
+        while let Ok(Ok((len, _))) =
+            tokio::time::timeout(Duration::from_millis(50), device.recv_from(&mut buf)).await
+        {
+            gets.push(Packet::from_bytes(&buf[..len]).unwrap());
+        }
+        gets
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn unanswered_security_object_read_is_retransmitted() {
+        let gets = security_object_reads(false).await;
+
+        assert_eq!(gets.len(), BOOTSTRAP_MAX_RETRANSMIT as usize + 1);
+        let mid = gets[0].header.message_id;
+        assert!(gets.iter().all(|get| get.header.message_id == mid));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn answered_security_object_read_is_not_retransmitted() {
+        let gets = security_object_reads(true).await;
+
+        assert!(gets.len() < BOOTSTRAP_MAX_RETRANSMIT as usize + 1);
     }
 }
