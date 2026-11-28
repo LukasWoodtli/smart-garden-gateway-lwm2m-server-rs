@@ -36,7 +36,7 @@ use crate::{
         bootstrap::{self, BootstrapRegistry},
         ipso::{IpsoModel, SharedIpso},
     },
-    model::{LwM2mCommand, LwM2mError, PendingOperation, FACTORY_RESET_PATH},
+    model::{LwM2mCommand, PendingOperation, FACTORY_RESET_PATH},
     persistence::PersistenceStore,
     registry::DeviceRegistry,
 };
@@ -44,7 +44,7 @@ use crate::{
 use super::{
     block::{block_handler_config, BlockLayer},
     content_format::SENML_CBOR,
-    set_tclass, BlockAckMap, TC_ENCRYPTED, TC_PLAIN,
+    set_tclass, token_array, AckMap, TC_ENCRYPTED, TC_PLAIN,
 };
 
 /// Op-ID counter for server-internal operations (factory reset etc.).
@@ -273,7 +273,7 @@ pub async fn run(
     event_sender: EventSender,
     ipso: SharedIpso,
     persistence: Arc<PersistenceStore>,
-    block_acks: BlockAckMap,
+    client_acks: AckMap,
     cancel: CancellationToken,
 ) -> Result<()> {
     let ctx = ServerCtx {
@@ -284,7 +284,7 @@ pub async fn run(
         event_sender,
         ipso,
         persistence,
-        block_acks,
+        client_acks,
     };
     serve(ctx, cancel).await
 }
@@ -384,7 +384,7 @@ pub struct ServerCtx {
     event_sender: EventSender,
     ipso: SharedIpso,
     persistence: Arc<PersistenceStore>,
-    block_acks: BlockAckMap,
+    client_acks: AckMap,
 }
 
 async fn send_response(socket: &UdpSocket, response: &OutboundMessage) -> Result<()> {
@@ -418,17 +418,10 @@ async fn handle_packet(packet: Packet, addr: SocketAddr, ctx: &ServerCtx) -> Res
         },
         // Device acknowledging one of our downlink requests.
         MessageType::Acknowledgement => {
-            handle_ack(
-                packet,
-                addr,
-                &ctx.registry,
-                &ctx.bootstrap_registry,
-                &ctx.block_acks,
-            )
-            .await?;
+            handle_ack(packet, addr, &ctx.bootstrap_registry, &ctx.client_acks).await?;
         }
         MessageType::Reset => {
-            // Device rejected our message — treat as error for the in-flight op.
+            // Device rejected our message — fail the waiting exchange.
             let token = token_array(packet.get_token());
             if ctx.bootstrap_registry.is_pending(&token).await {
                 warn!(%addr, "Bootstrap GET /0/0 reset by device");
@@ -439,14 +432,9 @@ async fn handle_packet(packet: Packet, addr: SocketAddr, ctx: &ServerCtx) -> Res
             {
                 warn!(%addr, "Bootstrap write op reset by device");
             } else {
-                // Drop the block-write sender (if any) — signals error to the block task.
-                ctx.block_acks.lock().await.remove(&token);
-                if let Some(op) = ctx.registry.complete_in_flight(addr, &token).await {
-                    let _ = op.response_tx.send(Err(LwM2mError::CoapError {
-                        class: 5,
-                        detail: 0,
-                    }));
-                }
+                // Drop the sender — the client service stack reports Reset.
+                let key = (addr, packet.header.message_id);
+                ctx.client_acks.lock().await.remove(&key);
             }
         }
     }
@@ -832,9 +820,8 @@ async fn handle_update(
 async fn handle_ack(
     packet: Packet,
     addr: SocketAddr,
-    registry: &DeviceRegistry,
     bootstrap_registry: &BootstrapRegistry,
-    block_acks: &BlockAckMap,
+    client_acks: &AckMap,
 ) -> Result<()> {
     let token = token_array(packet.get_token());
 
@@ -877,18 +864,16 @@ async fn handle_ack(
         return Ok(());
     }
 
-    // Block-wise transfer ACK (2.31 Continue or final response for block writes).
-    if let Some(tx) = block_acks.lock().await.remove(&token) {
-        let _ = tx.send(packet);
-        return Ok(());
+    // Route the ACK to the client exchange awaiting it (normal ops and
+    // block-write blocks alike). Spurious, duplicate or foreign ACKs find no
+    // matching entry and are ignored.
+    let key = (addr, packet.header.message_id);
+    let mut acks = client_acks.lock().await;
+    if acks.get(&key).is_some_and(|pending| pending.token == token) {
+        if let Some(pending) = acks.remove(&key) {
+            let _ = pending.tx.send(packet);
+        }
     }
-
-    let Some(op) = registry.complete_in_flight(addr, &token).await else {
-        // Spurious or duplicate ACK — ignore.
-        return Ok(());
-    };
-
-    let _ = op.response_tx.send(super::coap_response_to_result(&packet));
     Ok(())
 }
 
@@ -1510,13 +1495,6 @@ fn format_resource_value(val: &serde_json::Value) -> String {
     val.to_string()
 }
 
-fn token_array(token: &[u8]) -> [u8; 8] {
-    let mut arr = [0u8; 8];
-    let len = token.len().min(8);
-    arr[..len].copy_from_slice(&token[..len]);
-    arr
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1555,7 +1533,7 @@ mod tests {
                 tmp.path().join("persist"),
                 "coap://[::1]",
             )),
-            block_acks: crate::lwm2m::new_block_ack_map(),
+            client_acks: crate::lwm2m::new_ack_map(),
         };
         (ctx, tmp, dispatch_rx)
     }
@@ -1827,6 +1805,7 @@ mod tests {
 
     // Coalesce-layer tests exercise the production layer with service_fn mocks.
 
+    use crate::lwm2m::PendingAck;
     use coap_lite::block_handler::BlockValue;
     use std::sync::atomic::AtomicUsize;
     use tower::Layer as _;
@@ -2151,5 +2130,113 @@ mod tests {
         let bodies = bodies.lock().unwrap();
         assert_eq!(bodies.len(), 2);
         assert_eq!(bodies[1], [[b'x'; 16], [b'y'; 16]].concat());
+    }
+
+    const EXCHANGE_MID: u16 = 7;
+    const EXCHANGE_TOKEN: [u8; 2] = [0xAA, 0xBB];
+
+    fn ack_packet(kind: MessageType) -> Packet {
+        let mut pkt = Packet::new();
+        pkt.header.set_type(kind);
+        pkt.header.code = MessageClass::Response(Status::Changed);
+        pkt.header.message_id = EXCHANGE_MID;
+        pkt.set_token(EXCHANGE_TOKEN.to_vec());
+        pkt
+    }
+
+    async fn awaiting_exchange(ctx: &ServerCtx) -> oneshot::Receiver<Packet> {
+        let (tx, rx) = oneshot::channel();
+        let token = token_array(&EXCHANGE_TOKEN);
+        let pending = PendingAck { token, tx };
+        let key = (peer(), EXCHANGE_MID);
+        ctx.client_acks.lock().await.insert(key, pending);
+        rx
+    }
+
+    async fn deliver(service: &mut MessageHandler, addr: SocketAddr, packet: Packet) {
+        service.call(InboundMessage { addr, packet }).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn ack_from_other_peer_is_not_routed_to_exchange() {
+        let (ctx, _tmp, _rx) = test_ctx().await;
+        let mut exchange = awaiting_exchange(&ctx).await;
+        let mut service = MessageHandler::new(ctx);
+        let other: SocketAddr = "127.0.0.1:5999".parse().unwrap();
+
+        for addr in [other, peer()] {
+            deliver(&mut service, addr, ack_packet(MessageType::Acknowledgement)).await;
+            assert_eq!(exchange.try_recv().is_ok(), addr == peer());
+        }
+    }
+
+    #[tokio::test]
+    async fn ack_with_other_mid_is_not_routed_to_exchange() {
+        let (ctx, _tmp, _rx) = test_ctx().await;
+        let mut exchange = awaiting_exchange(&ctx).await;
+        let mut service = MessageHandler::new(ctx);
+
+        // For example a late duplicate ACK of the previous block.
+        let mut stale = ack_packet(MessageType::Acknowledgement);
+        stale.header.message_id = EXCHANGE_MID - 1;
+        deliver(&mut service, peer(), stale).await;
+        assert!(exchange.try_recv().is_err());
+
+        deliver(
+            &mut service,
+            peer(),
+            ack_packet(MessageType::Acknowledgement),
+        )
+        .await;
+        assert!(exchange.try_recv().is_ok());
+    }
+
+    #[tokio::test]
+    async fn ack_with_other_token_is_not_routed_to_exchange() {
+        let (ctx, _tmp, _rx) = test_ctx().await;
+        let mut exchange = awaiting_exchange(&ctx).await;
+        let mut service = MessageHandler::new(ctx);
+
+        let mut foreign = ack_packet(MessageType::Acknowledgement);
+        foreign.set_token(vec![0x01]);
+        deliver(&mut service, peer(), foreign).await;
+
+        assert!(matches!(
+            exchange.try_recv(),
+            Err(oneshot::error::TryRecvError::Empty)
+        ));
+    }
+
+    #[tokio::test]
+    async fn reset_without_token_fails_exchange() {
+        let (ctx, _tmp, _rx) = test_ctx().await;
+        let mut exchange = awaiting_exchange(&ctx).await;
+        let mut service = MessageHandler::new(ctx);
+
+        // RFC 7252 §4.2: a RST is an empty message matched by Message ID.
+        let mut rst = Packet::new();
+        rst.header.set_type(MessageType::Reset);
+        rst.header.message_id = EXCHANGE_MID;
+        deliver(&mut service, peer(), rst).await;
+
+        assert!(matches!(
+            exchange.try_recv(),
+            Err(oneshot::error::TryRecvError::Closed)
+        ));
+    }
+
+    #[tokio::test]
+    async fn reset_from_other_peer_keeps_exchange() {
+        let (ctx, _tmp, _rx) = test_ctx().await;
+        let mut exchange = awaiting_exchange(&ctx).await;
+        let mut service = MessageHandler::new(ctx);
+        let other: SocketAddr = "127.0.0.1:5999".parse().unwrap();
+
+        deliver(&mut service, other, ack_packet(MessageType::Reset)).await;
+
+        assert!(matches!(
+            exchange.try_recv(),
+            Err(oneshot::error::TryRecvError::Empty)
+        ));
     }
 }

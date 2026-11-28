@@ -37,6 +37,8 @@ pub struct TestGateway {
     pub bootstrap_registry: BootstrapRegistry,
     /// Shared event sender — tests can emit events or inspect the broadcast channel.
     pub event_sender: EventSender,
+    /// Hands downlink operations to the CoAP client, like the IPC handler.
+    pub dispatch_tx: mpsc::Sender<DispatchRequest>,
     // Keeps the temp directory alive for the lifetime of the gateway.
     _tmp: TempDir,
 }
@@ -58,8 +60,9 @@ impl TestGateway {
         let (dispatch_tx, dispatch_rx) = mpsc::channel::<DispatchRequest>(256);
         let dispatch_tx_ipc = dispatch_tx.clone();
         let dispatch_tx_hk = dispatch_tx.clone();
+        let dispatch_tx_test = dispatch_tx.clone();
         let cancel = CancellationToken::new();
-        let block_acks = lwm2m::new_block_ack_map();
+        let client_acks = lwm2m::new_ack_map();
         let ipso = Arc::new(RwLock::new(Arc::new(IpsoModel::default())));
 
         let persistence = Arc::new(PersistenceStore::new(
@@ -75,7 +78,7 @@ impl TestGateway {
             event_sender.clone(),
             ipso.clone(),
             persistence,
-            block_acks.clone(),
+            client_acks.clone(),
             cancel.clone(),
         ));
         tokio::spawn(lwm2m::client::run(
@@ -83,7 +86,7 @@ impl TestGateway {
             registry.clone(),
             dispatch_rx,
             event_sender.clone(),
-            block_acks,
+            client_acks,
             cancel.clone(),
         ));
         tokio::spawn(housekeeping::run(
@@ -119,6 +122,7 @@ impl TestGateway {
             registry,
             bootstrap_registry,
             event_sender,
+            dispatch_tx: dispatch_tx_test,
             _tmp: tmp,
         }
     }

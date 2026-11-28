@@ -321,7 +321,7 @@ fn registration_packet_for(ep: &str, mid: u16) -> Vec<u8> {
 }
 
 async fn recv_packet(sock: &UdpSocket) -> Vec<u8> {
-    let mut buf = vec![0u8; 512];
+    let mut buf = vec![0u8; 1500];
     let (len, _) = tokio::time::timeout(Duration::from_secs(2), sock.recv_from(&mut buf))
         .await
         .expect("response timeout")
@@ -481,6 +481,88 @@ async fn coap_block1_registration_is_reassembled() {
     assert!(device.objects.contains(&"1/1".to_string()));
     assert!(device.objects.contains(&"3/0".to_string()));
     assert!(device.objects.contains(&"5/0".to_string()));
+
+    gw.stop().await;
+}
+
+/// RFC 7959 client side through the full server: a downlink Block1 write
+/// (FOTA) completes when the device ACKs every block. The client's first
+/// Message ID equals the ID of the device's earlier registration, so the
+/// first ACK must not be mistaken for a retransmitted registration.
+#[tokio::test]
+async fn coap_block_write_completes_through_server_stack() {
+    use coap_lite::block_handler::BlockValue;
+    use lwm2mserver_rs::{
+        lwm2m::server::DispatchRequest,
+        model::{LwM2mCommand, PendingOperation, ResourcePath},
+    };
+
+    let gw = common::TestGateway::start().await;
+    gw.bootstrap_registry.mark_included("fota-device").await;
+    let device = UdpSocket::bind("[::1]:0").await.unwrap();
+    device
+        .send_to(
+            &registration_packet_for("fota-device", 0x0001),
+            gw.coap_addr,
+        )
+        .await
+        .unwrap();
+    recv_packet(&device).await;
+
+    let image = vec![0x5A; 1200];
+    let (response_tx, response_rx) = tokio::sync::oneshot::channel();
+    let write = LwM2mCommand::Write {
+        path: ResourcePath {
+            object_id: 5,
+            instance_id: 0,
+            resource_id: 0,
+        },
+        value: image.clone(),
+        content_format: 42,
+    };
+    gw.dispatch_tx
+        .send(DispatchRequest {
+            addr: device.local_addr().unwrap(),
+            ops: vec![PendingOperation::new(1, write, response_tx)],
+        })
+        .await
+        .unwrap();
+
+    let mut received = Vec::new();
+    loop {
+        let request = Packet::from_bytes(&recv_packet(&device).await).unwrap();
+        let block = request
+            .get_first_option_as::<BlockValue>(CoapOption::Block1)
+            .expect("large write must use Block1")
+            .unwrap();
+        received.extend_from_slice(&request.payload);
+
+        let mut ack = Packet::new();
+        ack.header.set_type(MessageType::Acknowledgement);
+        ack.header.message_id = request.header.message_id;
+        ack.set_token(request.get_token().to_vec());
+        let status = if block.more {
+            Status::Continue
+        } else {
+            Status::Changed
+        };
+        ack.header.code = MessageClass::Response(status);
+        ack.add_option_as(CoapOption::Block1, block.clone());
+        device
+            .send_to(&ack.to_bytes().unwrap(), gw.coap_addr)
+            .await
+            .unwrap();
+        if !block.more {
+            break;
+        }
+    }
+
+    let result = tokio::time::timeout(Duration::from_secs(2), response_rx)
+        .await
+        .expect("write must complete")
+        .unwrap();
+    assert!(result.is_ok(), "write failed: {result:?}");
+    assert_eq!(received, image);
 
     gw.stop().await;
 }
