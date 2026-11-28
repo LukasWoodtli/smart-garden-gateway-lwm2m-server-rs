@@ -28,6 +28,7 @@ pub enum ResourceType {
     Boolean,
     Time,
     Opaque,
+    Objlnk,
     CoreLink,
     UnsignedInteger,
 }
@@ -273,6 +274,7 @@ fn parse_resource_type(s: &str) -> ResourceType {
         "Boolean" => ResourceType::Boolean,
         "Time" => ResourceType::Time,
         "Opaque" => ResourceType::Opaque,
+        "Objlnk" => ResourceType::Objlnk,
         "Corelnk" | "CoreLink" => ResourceType::CoreLink,
         "Unsigned Integer" | "UnsignedInteger" => ResourceType::UnsignedInteger,
         _ => ResourceType::Integer,

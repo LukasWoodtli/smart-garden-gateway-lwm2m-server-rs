@@ -10,6 +10,7 @@ pub mod client;
 pub mod dedup_cache;
 pub mod ipso;
 pub mod retransmit;
+pub mod senml;
 pub mod server;
 
 use std::{net::SocketAddr, sync::Arc};
