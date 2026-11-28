@@ -5,12 +5,16 @@
 //! CoAP block-wise transfer (RFC 7959) as a tower layer.
 //!
 //! Sits below the dedup layers, so retransmitted blocks are answered from the
-//! response cache and never touch the reassembly state. Intermediate Block1
-//! blocks are answered with 2.31 Continue, oversized payloads without Block1
-//! with 4.13, block errors with their error code, and Block2 follow-ups are
-//! served from cache — all without calling the inner service. The final Block1 block forwards the reassembled body to the
-//! inner service and its response carries the Block1 echo option (§2.3).
-//! Large responses are fragmented into Block2 sequences.
+//! response cache and never touch the reassembly state. Block1 uploads are
+//! reassembled by [`Uploads`] (Wakaama's rules): intermediate blocks get
+//! 2.31 Continue, a missing block 4.08, an oversized upload 4.13 with Size1.
+//! The final block forwards the reassembled body to the inner service and its
+//! response carries the Block1 echo option (§2.3).
+//!
+//! coap-lite's `BlockHandler` does the rest: oversized payloads without
+//! Block1 get 4.13, large responses are fragmented into Block2 sequences, and
+//! Block2 follow-ups are served from its cache — all without calling the
+//! inner service.
 
 use std::{
     future::Future,
@@ -22,11 +26,13 @@ use std::{
 
 use coap_lite::{
     block_handler::{BlockHandler, BlockHandlerConfig, BlockValue},
-    CoapOption, CoapRequest, MessageClass, Packet,
+    CoapOption, CoapRequest, MessageClass, Packet, ResponseType as Status,
 };
+use tokio::time::Instant;
 use tower::{Layer, Service};
-use tracing::error;
+use tracing::{error, warn};
 
+use super::block1::{BlockStep, UploadKey, Uploads, MAX_UPLOAD_BODY};
 use super::server::{
     is_bootstrap_request, InboundMessage, OutboundMessage, Reply, COAP_EXCHANGE_LIFETIME,
 };
@@ -47,6 +53,7 @@ pub fn block_handler_config() -> BlockHandlerConfig {
 pub struct BlockService<S> {
     inner: S,
     block_handler: Arc<Mutex<BlockHandler<SocketAddr>>>,
+    uploads: Arc<Mutex<Uploads>>,
 }
 
 impl<S: Clone> Clone for BlockService<S> {
@@ -54,17 +61,134 @@ impl<S: Clone> Clone for BlockService<S> {
         BlockService {
             inner: self.inner.clone(),
             block_handler: Arc::clone(&self.block_handler),
+            uploads: Arc::clone(&self.uploads),
         }
     }
 }
 
 impl<S> BlockService<S> {
     pub fn new(inner: S, config: BlockHandlerConfig) -> Self {
+        let uploads = Uploads::new(config.cache_expiry_duration);
         BlockService {
             inner,
             block_handler: Arc::new(Mutex::new(BlockHandler::new(config))),
+            uploads: Arc::new(Mutex::new(uploads)),
         }
     }
+}
+
+type ReplyFuture<E> = Pin<Box<dyn Future<Output = Result<Reply, E>> + Send>>;
+
+impl<S> BlockService<S>
+where
+    S: Service<InboundMessage, Response = Reply>,
+    S::Error: Send + 'static,
+    S::Future: Send + 'static,
+{
+    /// Handles one block of a Block1 upload.
+    fn call_block1(&mut self, msg: InboundMessage, block: BlockValue) -> ReplyFuture<S::Error> {
+        let addr = msg.addr;
+        let key = upload_key(&msg.packet, addr);
+        let step = lock(&self.uploads).accept(key, &block, &msg.packet.payload, Instant::now());
+        let reply = match step {
+            BlockStep::Continue(echo) => {
+                block_reply(&msg.packet, addr, Status::Continue, Some(echo))
+            }
+            BlockStep::Incomplete => {
+                warn!(%addr, num = block.num, "Block1 block out of order");
+                block_reply(&msg.packet, addr, Status::RequestEntityIncomplete, None)
+            }
+            BlockStep::TooLarge => {
+                block_reply(&msg.packet, addr, Status::RequestEntityTooLarge, None)
+            }
+            BlockStep::Complete(body, echo) => return self.forward_upload(msg, body, echo),
+        };
+        Box::pin(async move { Ok(reply) })
+    }
+
+    /// Forwards a reassembled upload; the response echoes the last block.
+    fn forward_upload(
+        &mut self,
+        msg: InboundMessage,
+        body: Vec<u8>,
+        echo: BlockValue,
+    ) -> ReplyFuture<S::Error> {
+        let mut packet = msg.packet;
+        packet.clear_option(CoapOption::Block1);
+        packet.payload = body;
+        let request = CoapRequest::from_packet(packet.clone(), msg.addr);
+        let inner_fut = self.inner.call(InboundMessage {
+            addr: msg.addr,
+            packet,
+        });
+        let block_handler = Arc::clone(&self.block_handler);
+        Box::pin(async move {
+            let mut reply = inner_fut.await?;
+            reply.response = reply
+                .response
+                .map(|resp| finish_response(resp, request, &block_handler, Some(echo)));
+            Ok(reply)
+        })
+    }
+}
+
+fn request_block1(packet: &Packet) -> Option<BlockValue> {
+    packet
+        .get_first_option_as::<BlockValue>(CoapOption::Block1)
+        .and_then(|x| x.ok())
+}
+
+/// Uploads are told apart by device, method and path.
+fn upload_key(packet: &Packet, addr: SocketAddr) -> UploadKey {
+    let path: Vec<String> = packet
+        .get_option(CoapOption::UriPath)
+        .map(|segments| {
+            segments
+                .iter()
+                .map(|s| String::from_utf8_lossy(s).into_owned())
+                .collect()
+        })
+        .unwrap_or_default();
+    (addr, format!("{:?} {}", packet.header.code, path.join("/")))
+}
+
+/// A response to `request` without payload, optionally echoing a Block1
+/// option. A 4.13 tells the device the largest upload we take (Size1).
+fn block_reply(
+    request: &Packet,
+    addr: SocketAddr,
+    status: Status,
+    block1: Option<BlockValue>,
+) -> Reply {
+    let mut coap_request = CoapRequest::from_packet(request.clone(), addr);
+    let Some(response) = coap_request.response.as_mut() else {
+        return Reply::default();
+    };
+    response.set_status(status);
+    if let Some(block) = block1 {
+        response.message.add_option_as(CoapOption::Block1, block);
+    }
+    add_size1_if_too_large(&mut response.message);
+    let response = response
+        .message
+        .to_bytes()
+        .ok()
+        .map(|bytes| OutboundMessage {
+            addr,
+            bytes,
+            encrypted: !is_bootstrap_request(request),
+        });
+    Reply::from(response)
+}
+
+/// RFC 7959 §2.9.3: a 4.13 carries the largest body accepted, as Size1.
+fn add_size1_if_too_large(response: &mut Packet) {
+    if response.header.code != MessageClass::Response(Status::RequestEntityTooLarge) {
+        return;
+    }
+    let size = (MAX_UPLOAD_BODY as u32).to_be_bytes();
+    let first = size.iter().position(|b| *b != 0).unwrap_or(size.len() - 1);
+    response.add_option(CoapOption::Size1, size[first..].to_vec());
 }
 
 impl<S> Service<InboundMessage> for BlockService<S>
@@ -86,15 +210,16 @@ where
         if !matches!(msg.packet.header.code, MessageClass::Request(_)) {
             return Box::pin(self.inner.call(msg));
         }
+        if let Some(block) = request_block1(&msg.packet) {
+            return self.call_block1(msg, block);
+        }
         let addr = msg.addr;
         let block_handler = Arc::clone(&self.block_handler);
         let mut request = CoapRequest::from_packet(msg.packet, addr);
 
-        // true → consumed by the block handler (2.31 Continue, 4.13 Too
-        // Large, a block error, or a cached Block2 chunk sits in
-        // request.response).
-        // false → pass on; a final Block1 block has been replaced with the
-        // reassembled body and the Block1 ack pre-set in request.response.
+        // true → consumed by the block handler (4.13 Too Large, a block
+        // error, or a cached Block2 chunk sits in request.response).
+        // false → pass on.
         let handled = {
             let mut h = lock(&block_handler);
             h.intercept_request(&mut request)
@@ -105,6 +230,10 @@ where
             let encrypted = !is_bootstrap_request(&request.message);
             let response = request
                 .response
+                .map(|mut r| {
+                    add_size1_if_too_large(&mut r.message);
+                    r
+                })
                 .and_then(|r| r.message.to_bytes().ok())
                 .map(|bytes| OutboundMessage {
                     addr,
@@ -114,15 +243,6 @@ where
             return Box::pin(async move { Ok(Reply::from(response)) });
         }
 
-        // Save the Block1 ack: the inner response replaces request.response
-        // and the ack must be re-attached afterwards (RFC 7959 §2.3).
-        let block1_ack = request.response.as_ref().and_then(|r| {
-            r.message
-                .get_first_option_as::<BlockValue>(CoapOption::Block1)
-                .and_then(|x| x.ok())
-        });
-
-        // The inner service sees the reassembled body.
         let inner_fut = self.inner.call(InboundMessage {
             addr,
             packet: request.message.clone(),
@@ -132,19 +252,17 @@ where
             let mut reply = inner_fut.await?;
             reply.response = reply
                 .response
-                .map(|resp| finish_response(resp, request, &block_handler, block1_ack));
+                .map(|resp| finish_response(resp, request, &block_handler, None));
             Ok(reply)
         })
     }
 }
 
-/// Locks the shared block handler. A panic in one request must not stop
-/// block-wise transfers for good, so a poisoned lock is used anyway: the
-/// handler's state is per peer and expires on its own.
-fn lock(
-    block_handler: &Mutex<BlockHandler<SocketAddr>>,
-) -> MutexGuard<'_, BlockHandler<SocketAddr>> {
-    block_handler.lock().unwrap_or_else(PoisonError::into_inner)
+/// Locks shared block state (block handler or uploads). A panic in one
+/// request must not stop block-wise transfers for good, so a poisoned lock
+/// is used anyway: the state is per peer and expires on its own.
+fn lock<T>(state: &Mutex<T>) -> MutexGuard<'_, T> {
+    state.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 /// Lets the block handler cache and fragment an oversized response (Block2),
@@ -322,6 +440,51 @@ mod tests {
             .get_first_option_as::<BlockValue>(CoapOption::Block1)
             .and_then(|x| x.ok())
             .is_some());
+        assert_eq!(size1_of(&p), Some(MAX_UPLOAD_BODY));
+    }
+
+    fn size1_of(packet: &Packet) -> Option<usize> {
+        let bytes = packet.get_option(CoapOption::Size1)?.front()?.clone();
+        Some(bytes.iter().fold(0, |acc, b| (acc << 8) | usize::from(*b)))
+    }
+
+    #[tokio::test]
+    async fn missing_block1_block_is_answered_incomplete() {
+        let inner = CreatedService::default();
+        let captured = Arc::clone(&inner.0);
+        let mut svc = BlockService::new(inner, block_handler_config());
+        let first = BlockValue::new(0, true, 16).unwrap();
+        let third = BlockValue::new(2, false, 16).unwrap();
+
+        svc.call(make_post(&[1; 16], Some(first), 60))
+            .await
+            .unwrap();
+        let resp = svc
+            .call(make_post(&[3; 4], Some(third), 61))
+            .await
+            .unwrap()
+            .response
+            .unwrap();
+
+        assert_eq!(response_code(&resp), "4.08");
+        assert!(captured.lock().unwrap().is_empty(), "nothing forwarded");
+    }
+
+    #[tokio::test]
+    async fn oversized_upload_is_answered_with_size1() {
+        let mut svc = BlockService::new(CreatedService::default(), block_handler_config());
+        let last = BlockValue::new(MAX_UPLOAD_BODY / 1024, true, 1024).unwrap();
+
+        let resp = svc
+            .call(make_post(&[0; 1024], Some(last), 62))
+            .await
+            .unwrap()
+            .response
+            .unwrap();
+
+        assert_eq!(response_code(&resp), "4.13");
+        let p = Packet::from_bytes(&resp.bytes).unwrap();
+        assert_eq!(size1_of(&p), Some(MAX_UPLOAD_BODY));
     }
 
     #[tokio::test]
@@ -450,12 +613,11 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn block_handler_error_is_answered_without_inner_service() {
+    async fn block_without_upload_start_is_answered_incomplete() {
         let inner = CreatedService::default();
         let captured = Arc::clone(&inner.0);
         let mut svc = BlockService::new(inner, block_handler_config());
-        // An offset far beyond the reassembly buffer limit.
-        let blk = BlockValue::new(60_000, true, 1024).unwrap();
+        let blk = BlockValue::new(5, true, 1024).unwrap();
 
         let resp = svc
             .call(make_post(b"x", Some(blk), 45))
@@ -464,7 +626,7 @@ mod tests {
             .response
             .unwrap();
 
-        assert_eq!(response_code(&resp), "5.00");
+        assert_eq!(response_code(&resp), "4.08");
         assert!(captured.lock().unwrap().is_empty());
     }
 
