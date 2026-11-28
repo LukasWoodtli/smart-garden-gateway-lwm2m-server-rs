@@ -189,11 +189,41 @@ impl Service<InboundMessage> for MessageHandler {
     fn call(&mut self, msg: InboundMessage) -> Self::Future {
         let ctx = self.ctx.clone();
         Box::pin(async move {
-            handle_packet(msg.packet, msg.addr, &ctx)
-                .await
-                .map_err(|e| ServerError::Handler(e.to_string()))
+            let request = msg.packet.clone();
+            match handle_packet(msg.packet, msg.addr, &ctx).await {
+                Ok(reply) => Ok(reply),
+                Err(e) => {
+                    warn!(addr = %msg.addr, "Error handling CoAP packet: {e}");
+                    internal_error_reply(&request, msg.addr)
+                        .ok_or_else(|| ServerError::Handler(e.to_string()))
+                }
+            }
         })
     }
+}
+
+/// True for a request the device sends to us (CON/NON with a method code).
+fn is_device_request(packet: &Packet) -> bool {
+    let request_type = matches!(
+        packet.header.get_type(),
+        MessageType::Confirmable | MessageType::NonConfirmable
+    );
+    request_type && matches!(packet.header.code, MessageClass::Request(_))
+}
+
+/// A request whose handling failed is answered with 5.00, as in Wakaama, so
+/// the device stops retransmitting it. ACK and RST get no reply.
+fn internal_error_reply(request: &Packet, addr: SocketAddr) -> Option<Reply> {
+    if !is_device_request(request) {
+        return None;
+    }
+    let bytes = make_response_bytes(request, Status::InternalServerError, None).ok()?;
+    let response = OutboundMessage {
+        addr,
+        bytes,
+        encrypted: !is_bootstrap_request(request),
+    };
+    Some(Some(response).into())
 }
 
 type CoapService = BoxService<InboundMessage, Reply, ServerError>;
@@ -2130,6 +2160,35 @@ mod tests {
         let bodies = bodies.lock().unwrap();
         assert_eq!(bodies.len(), 2);
         assert_eq!(bodies[1], [[b'x'; 16], [b'y'; 16]].concat());
+    }
+
+    #[test]
+    fn failed_request_is_answered_with_internal_server_error() {
+        let request = registration_packet(0x0030);
+
+        let reply = internal_error_reply(&request, peer()).expect("CON gets a reply");
+
+        let response = reply.response.expect("5.00 response");
+        assert!(response.encrypted);
+        let pkt = Packet::from_bytes(&response.bytes).unwrap();
+        assert_eq!(pkt.header.message_id, 0x0030);
+        assert_eq!(
+            pkt.header.code,
+            MessageClass::Response(Status::InternalServerError)
+        );
+    }
+
+    #[test]
+    fn failed_bootstrap_is_answered_unencrypted() {
+        let reply = internal_error_reply(&bootstrap_packet("ep", 1), peer()).unwrap();
+        assert!(!reply.response.unwrap().encrypted);
+    }
+
+    #[test]
+    fn failed_ack_handling_gets_no_reply() {
+        let mut ack = message("10.0.0.1:5683", MessageType::Acknowledgement, 1).packet;
+        ack.header.code = MessageClass::Response(Status::Changed);
+        assert!(internal_error_reply(&ack, peer()).is_none());
     }
 
     const EXCHANGE_MID: u16 = 7;
