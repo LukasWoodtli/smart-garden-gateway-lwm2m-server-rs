@@ -373,6 +373,24 @@ impl DeviceRegistry {
         Some(dev.state.clone())
     }
 
+    /// Patch the sub-state at `path` without removing values, as Python's
+    /// `_update_state`. Returns the full new state, or `None` for an unknown device.
+    pub async fn update_device_state(
+        &self,
+        endpoint: &str,
+        path: &str,
+        payload: serde_json::Value,
+    ) -> Option<serde_json::Value> {
+        let mut inner = self.inner.write().await;
+        let &id = inner.by_endpoint.get(endpoint)?;
+        let dev = inner.by_id.get_mut(&id)?;
+        let segments = state_path_segments(path);
+        let (new_sub_state, provided_urn) = clean_new_state(&segments, payload);
+        set_object_urn(&mut dev.state, &segments, provided_urn);
+        patch_without_removals(sub_state_mut(&mut dev.state, &segments), new_sub_state);
+        Some(dev.state.clone())
+    }
+
     /// Remove a device by socket address. Returns the endpoint name if found.
     /// Pending ops have their response channels fired with Timeout.
     pub async fn remove_by_addr(&self, addr: SocketAddr) -> Option<String> {
@@ -466,6 +484,34 @@ fn sub_state_mut<'a>(
     })
 }
 
+/// Apply `source` to `target` as Python's `dictdiffer` patch with the
+/// removals filtered out: objects and arrays are patched per key and index,
+/// other values are replaced.
+fn patch_without_removals(target: &mut serde_json::Value, source: serde_json::Value) {
+    use serde_json::Value;
+    match (target, source) {
+        (Value::Object(target), Value::Object(source)) => {
+            for (key, value) in source {
+                match target.get_mut(&key) {
+                    Some(old) => patch_without_removals(old, value),
+                    None => {
+                        target.insert(key, value);
+                    }
+                }
+            }
+        }
+        (Value::Array(target), Value::Array(source)) => {
+            for (index, value) in source.into_iter().enumerate() {
+                match target.get_mut(index) {
+                    Some(old) => patch_without_removals(old, value),
+                    None => target.push(value),
+                }
+            }
+        }
+        (target, source) => *target = source,
+    }
+}
+
 fn json_merge(target: &mut serde_json::Value, source: serde_json::Value) {
     if let (Some(t), serde_json::Value::Object(s)) = (target.as_object_mut(), source) {
         for (k, v) in s {
@@ -482,6 +528,7 @@ fn json_merge(target: &mut serde_json::Value, source: serde_json::Value) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
 
     #[tokio::test]
     async fn later_snapshots_get_higher_versions() {
@@ -595,6 +642,199 @@ mod tests {
         let state = registry
             .overwrite_device_state("ep", "a", serde_json::json!({}))
             .await;
+
+        assert_eq!(state, None);
+    }
+
+    /// Python's `CasesUpdate` and `CasesUrn` (tests/test_state.py): initial
+    /// state, update path, update payload, expected state.
+    async fn assert_update(
+        initial: serde_json::Value,
+        path: &str,
+        payload: serde_json::Value,
+        expected: serde_json::Value,
+    ) {
+        let registry = registry_with_state(initial).await;
+
+        let state = registry.update_device_state("ep", path, payload).await;
+
+        assert_eq!(state, Some(expected));
+    }
+
+    #[tokio::test]
+    async fn update_object_not_existing() {
+        assert_update(json!({}), "device", json!({}), json!({"device": {}})).await;
+    }
+
+    #[tokio::test]
+    async fn update_object_instance_not_existing() {
+        let expected = json!({"device": {"0": {}}});
+        assert_update(json!({}), "device/0", json!({}), expected).await;
+    }
+
+    #[tokio::test]
+    async fn update_object_instance_resource_not_existing() {
+        let expected = json!({"device": {"0": {"model_number": {"vs": "1"}}}});
+        assert_update(
+            json!({}),
+            "device/0/model_number",
+            json!({"vs": "1"}),
+            expected,
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn update_additional_object_instance() {
+        let initial = json!({"device": {"0": {}}});
+        let expected = json!({"device": {"0": {}, "1": {}}});
+        assert_update(initial, "device/1", json!({}), expected).await;
+    }
+
+    fn model_and_firmware() -> serde_json::Value {
+        json!({"device": {"0": {"model_number": {"vs": "1"}, "firmware_version": {"vs": "2"}}}})
+    }
+
+    #[tokio::test]
+    async fn update_non_overlapping_path_root() {
+        let initial = json!({"device": {"0": {"model_number": {"vs": "1"}}}});
+        let payload = json!({"device": {"0": {"firmware_version": {"vs": "2"}}}});
+        assert_update(initial, "", payload, model_and_firmware()).await;
+    }
+
+    #[tokio::test]
+    async fn update_non_overlapping_path_object() {
+        let initial = json!({"device": {"0": {"model_number": {"vs": "1"}}}});
+        let payload = json!({"0": {"firmware_version": {"vs": "2"}}});
+        assert_update(initial, "device", payload, model_and_firmware()).await;
+    }
+
+    #[tokio::test]
+    async fn update_non_overlapping_path_object_instance() {
+        let initial = json!({"device": {"0": {"model_number": {"vs": "1"}}}});
+        let payload = json!({"firmware_version": {"vs": "2"}});
+        assert_update(initial, "device/0", payload, model_and_firmware()).await;
+    }
+
+    #[tokio::test]
+    async fn update_non_overlapping_path_resource() {
+        let initial = json!({"device": {"0": {"model_number": {"vs": "1"}}}});
+        let path = "device/0/firmware_version";
+        assert_update(initial, path, json!({"vs": "2"}), model_and_firmware()).await;
+    }
+
+    #[tokio::test]
+    async fn update_object_instance_resources_overlapping() {
+        let payload = json!({
+            "firmware_version": {"vs": "software"},
+            "hardware_version": {"vs": "hardware"},
+            "software_version": {"vs": "software"},
+        });
+        let expected = json!({"device": {"0": {
+            "model_number": {"vs": "1"},
+            "firmware_version": {"vs": "software"},
+            "hardware_version": {"vs": "hardware"},
+            "software_version": {"vs": "software"},
+        }}});
+        assert_update(model_and_firmware(), "device/0", payload, expected).await;
+    }
+
+    #[tokio::test]
+    async fn update_object_resource_multiple_instances() {
+        let expected = json!({"device": {"0": {"error_code": {"ai": [1, 2]}}}});
+        let path = "device/0/error_code";
+        assert_update(json!({}), path, json!({"ai": [1, 2]}), expected).await;
+    }
+
+    #[tokio::test]
+    async fn update_object_resource_multiple_instances_overwrite() {
+        let initial = json!({"device": {"0": {"error_code": {"ai": [1, 2]}}}});
+        let expected = json!({"device": {"0": {"error_code": {"ai": [2, 4]}}}});
+        let path = "device/0/error_code";
+        assert_update(initial, path, json!({"ai": [2, 4]}), expected).await;
+    }
+
+    /// Python's patch keeps what the update does not have: a shorter array
+    /// keeps its old tail and a new value key keeps the old one.
+    #[tokio::test]
+    async fn update_does_not_remove_old_values() {
+        let initial = json!({"t": {"0": {"a": {"ai": [1, 2, 3]}, "b": {"vs": "1"}}}});
+        let payload = json!({"a": {"ai": [4]}, "b": {"as": ["x"]}});
+        let expected = json!({"t": {"0": {"a": {"ai": [4, 2, 3]}, "b": {"vs": "1", "as": ["x"]}}}});
+        assert_update(initial, "t/0", payload, expected).await;
+    }
+
+    #[tokio::test]
+    async fn update_replaces_value_of_other_type() {
+        let initial = json!({"t": {"0": {"a": {"x": 1}, "b": [{"k": 1, "j": 2}]}}});
+        let payload = json!({"a": [1], "b": [{"k": 3}]});
+        let expected = json!({"t": {"0": {"a": [1], "b": [{"k": 3, "j": 2}]}}});
+        assert_update(initial, "t/0", payload, expected).await;
+    }
+
+    const URN: &str = "urn:oma:lwm2m:oma:3:1.1";
+    const URN_OLD: &str = "urn:oma:lwm2m:oma:3:1.0";
+
+    #[tokio::test]
+    async fn update_urn_object() {
+        let expected = json!({"device": {"_urn": URN}});
+        assert_update(json!({}), "device", json!({"_urn": URN}), expected).await;
+    }
+
+    #[tokio::test]
+    async fn update_urn_object_instance() {
+        let expected = json!({"device": {"0": {}, "_urn": URN}});
+        assert_update(json!({}), "device/0", json!({"_urn": URN}), expected).await;
+    }
+
+    #[tokio::test]
+    async fn update_urn_resource_instance() {
+        let payload = json!({"vs": "1", "_urn": URN});
+        let expected = json!({"device": {"_urn": URN, "0": {"model_number": {"vs": "1"}}}});
+        assert_update(json!({}), "device/0/model_number", payload, expected).await;
+    }
+
+    #[tokio::test]
+    async fn update_urn_change_object() {
+        let initial = json!({"device": {"_urn": URN_OLD}});
+        let expected = json!({"device": {"_urn": URN}});
+        assert_update(initial, "device", json!({"_urn": URN}), expected).await;
+    }
+
+    #[tokio::test]
+    async fn update_urn_change_object_instance() {
+        let initial = json!({"device": {"_urn": URN_OLD}});
+        let expected = json!({"device": {"0": {}, "_urn": URN}});
+        assert_update(initial, "device/0", json!({"_urn": URN}), expected).await;
+    }
+
+    #[tokio::test]
+    async fn update_urn_change_resource_instance() {
+        let initial = json!({"device": {"_urn": URN_OLD}});
+        let payload = json!({"vs": "1", "_urn": URN});
+        let expected = json!({"device": {"_urn": URN, "0": {"model_number": {"vs": "1"}}}});
+        assert_update(initial, "device/0/model_number", payload, expected).await;
+    }
+
+    #[tokio::test]
+    async fn update_urn_missing_not_removing() {
+        let initial = json!({"device": {"_urn": URN}});
+        let expected = json!({"device": {"0": {}, "_urn": URN}});
+        assert_update(initial, "device/0", json!({}), expected).await;
+    }
+
+    #[tokio::test]
+    async fn update_urn_same() {
+        let initial = json!({"device": {"_urn": URN}});
+        let expected = json!({"device": {"0": {}, "_urn": URN}});
+        assert_update(initial, "device/0", json!({"_urn": URN}), expected).await;
+    }
+
+    #[tokio::test]
+    async fn update_unknown_device_returns_none() {
+        let registry = DeviceRegistry::new();
+
+        let state = registry.update_device_state("ep", "a", json!({})).await;
 
         assert_eq!(state, None);
     }

@@ -98,6 +98,36 @@ pub fn content_paths(data: &[u8]) -> Vec<Vec<u32>> {
     paths
 }
 
+/// Path of the `/dp` update event, as the Python Send handler: one content
+/// path gives that path, several paths in one object give the object, other
+/// cases give the root.
+pub fn event_path(content_paths: &[Vec<u32>]) -> Vec<u32> {
+    match content_paths {
+        [path] => path.clone(),
+        [first, rest @ ..] if rest.iter().all(|path| path[0] == first[0]) => vec![first[0]],
+        _ => Vec::new(),
+    }
+}
+
+/// `/<obj>/<inst>/<res>[/<res_inst>]` IDs → `obj_name/inst/res_name[/res_inst]`,
+/// as Python's `to_name_path`.  Unknown objects and resources keep their IDs.
+pub fn name_path(path: &[u32], ipso: &IpsoModel, versions: &HashMap<u32, String>) -> String {
+    let objects = Objects { ipso, versions };
+    let obj_def = path.first().and_then(|obj_id| objects.get(*obj_id));
+    path.iter()
+        .enumerate()
+        .map(|(level, id)| match (level, obj_def) {
+            (0, Some(def)) => def.name.clone(),
+            (2, Some(def)) => def
+                .resources
+                .get(id)
+                .map_or_else(|| id.to_string(), |r| r.name.clone()),
+            _ => id.to_string(),
+        })
+        .collect::<Vec<_>>()
+        .join("/")
+}
+
 fn parse_records(data: &[u8]) -> Option<Vec<Record>> {
     let top: Cbor = match ciborium::from_reader(data) {
         Ok(v) => v,
@@ -547,5 +577,43 @@ mod tests {
     fn extract_missing_instance() {
         let payload = decode(vec![record("/32765/0/1", 3, "a")]);
         assert_eq!(extract_payload_at_path(payload, &[32765, 5]), None);
+    }
+
+    /// Python's `test_name_path_to_string` (tests/test_ipso.py).
+    #[test]
+    fn name_path_to_string() {
+        let ipso = testing_model();
+        let name = |path: &[u32]| name_path(path, &ipso, &versions());
+        assert_eq!(name(&[]), "");
+        assert_eq!(name(&[32765]), "testing");
+        assert_eq!(name(&[32765, 0]), "testing/0");
+        assert_eq!(name(&[32765, 0, 1]), "testing/0/string_single");
+        assert_eq!(name(&[32765, 0, 2, 1]), "testing/0/string_multiple/1");
+    }
+
+    #[test]
+    fn name_path_keeps_unknown_ids_as_numbers() {
+        let ipso = testing_model();
+        let name = |path: &[u32]| name_path(path, &ipso, &versions());
+        assert_eq!(name(&[9999, 0, 1]), "9999/0/1");
+        assert_eq!(name(&[32765, 0, 999]), "testing/0/999");
+    }
+
+    #[test]
+    fn event_path_of_one_container_is_that_container() {
+        assert_eq!(event_path(&[vec![32765, 0]]), vec![32765, 0]);
+        assert_eq!(event_path(&[vec![32765, 0, 2]]), vec![32765, 0, 2]);
+    }
+
+    #[test]
+    fn event_path_of_containers_in_one_object_is_the_object() {
+        let paths = [vec![32765, 0], vec![32765, 1, 2]];
+        assert_eq!(event_path(&paths), vec![32765]);
+    }
+
+    #[test]
+    fn event_path_of_several_objects_is_root() {
+        assert_eq!(event_path(&[vec![32765, 0], vec![3, 0]]), Vec::<u32>::new());
+        assert_eq!(event_path(&[]), Vec::<u32>::new());
     }
 }

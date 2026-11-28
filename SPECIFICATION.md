@@ -89,9 +89,9 @@ IPC messages use a JSON array envelope. Each element has four fields:
 <!-- markdownlint-disable line-length -->
 | Field | Type | Description |
 | --- | --- | --- |
-| `op` | string | `"update"`, `"delete"` (events); `"read"`, `"write"`, `"execute"` (commands) |
+| `op` | string | `"update"`, `"delete"`, `"overwrite"` (events); `"read"`, `"write"`, `"execute"` (commands) |
 | `entity` | object | `{"device": "<sgtin>", "path": "..."}` or `{"service": "lwm2mserver", "path": "..."}` |
-| `payload` | object | Dict of typed values (`vs`, `vi`, `vf`, `vb`, `vo`, `vt` keys for string/int/float/bool/opaque/time) |
+| `payload` | object | Dict of typed values (`vs`, `vi`, `vf`, `vb`, `vo`, `vt`, `vl` keys for string/int/float/bool/opaque/time/object link; arrays use `as`, `ai`, `af`, `ab`, `ao`, `at`, `al`) |
 | `metadata` | object | Source service name, monotone sequence number, LWM2M response codes |
 <!-- markdownlint-enable line-length -->
 
@@ -196,13 +196,25 @@ The server:
    (`/<obj>/<inst>/<res>[/<res_inst>]`).
 2. Looks up each object ID in `IpsoModel` (using the device's per-object version
    from registration) to get names and resource types.
-3. Encodes values into the typed payload format (`vi`, `vf`, `vs`, `vb`, `vo`,
-   `vt`); multi-instance resources use array variants (`ai`, `af`, `as`, `ab`,
-   `ao`).
-4. Deep-merges the decoded state into the device's in-memory state object.
-5. Publishes the merged partial state as an `update` event to all event socket
-   subscribers.
-6. Persists the full merged state to `devices/<sgtin>.json` asynchronously.
+3. Encodes values into the typed payload format. The value key comes from the
+   IPSO type of the resource, not from the SenML key (`vs`, `vi`, `vf`, `vb`,
+   `vo`, `vt`, `vl`). Multi-instance resources use the array keys (`as`, `ai`,
+   `af`, `ab`, `ao`, `at`, `al`). The array is as long as the highest resource
+   instance ID plus one, and gaps hold `null`. The server skips resource
+   instances with an ID of 1024 or more and logs a warning.
+4. Selects the event path from the content paths (the containers that hold
+   values), as the Python server does. One content path gives that path:
+   single resources of one instance give the instance (`testing/0`), one
+   multi-instance resource gives the resource (`testing/0/string_multiple`).
+   Several paths in one object give the object (`testing`). Other cases give
+   the root (`""`).
+   The payload is cut down to the event path.
+5. Patches the payload into the device's in-memory state at the event path.
+   Values that the payload does not have are kept. The `_urn` goes to the
+   object level.
+6. Publishes the payload as an `update` event at the event path to all event
+   socket subscribers.
+7. Persists the full state to `devices/<sgtin>.json` asynchronously.
 
 ### 9. Operations (Write / Execute)
 
@@ -212,6 +224,7 @@ Commands arrive on the command socket as JSON arrays. Supported operations:
 | `op` | `entity.path` | Action |
 | --- | --- | --- |
 | `read` | `devices` | Returns the in-memory state + online status for all included devices |
+| `read` | `<obj>/<inst>[/<res>]` (names or IDs) | Reads from the device, see "Device read" below |
 | `execute` | `includable_device/<id>/include` | Approves inclusion for device with given id |
 | `execute` | `device/0/factory_reset` | Triggers exclusion: sends factory reset to device, removes from registry and included list |
 | `execute` | any other `obj/inst/res` path | Looks up numeric IDs via IpsoModel, dispatches `Execute` to device |
@@ -225,6 +238,39 @@ via `IpsoModel`, using the device's registered object version for that object.
 
 Operations are dispatched via an `mpsc` channel to the CoAP dispatch task and
 awaited via a `oneshot` channel. Timeout is 30 seconds.
+
+#### Device read
+
+A read with `entity` `{"device": "<sgtin>", "path": "<path>"}` (no `service`)
+sends a CoAP Read to the device. The path is a name path
+(`testing/0/string_single`) or an ID path (`32765/0/1`). It has one to three
+levels. The response looks like this:
+
+```json
+{
+  "success": true,
+  "payload": {"vs": "a", "ts": 1234567890},
+  "metadata": {
+    "lwm2m_client_id": 1,
+    "lwm2m_uri": [32765, 0, 1],
+    "lwm2m_response": "CONTENT",
+    "lwm2m_response_code": 69
+  }
+}
+```
+
+- `success` is `true` only for a 2.05 reply. Other CoAP replies come back with
+  `success: false` and their status in the metadata.
+- The `payload` is the decoded SenML+CBOR reply, cut down to the requested
+  path. A reply in another format (for example TLV) comes back without
+  `payload`.
+- An unknown device, a bad path, a timeout or a 5.03 reply gives an error
+  message: `{"success": false, "payload": {"vs": "<text>"}, "metadata":
+  {"error_source": "lwm2mserver"}}`.
+- After a successful read the server overwrites the device state at the
+  requested path (as written in the request), persists it and publishes an
+  `overwrite` event with the same payload. The event is sent before the state
+  is saved to disk.
 
 ### 10. Firmware Update (FOTA)
 
@@ -410,12 +456,20 @@ bootstrap requests from any address without restriction.
 | Offline ping window | unlimited | 6 h (`OFFLINE_PING_MAX_DURATION`) |
 <!-- markdownlint-enable line-length -->
 
-### No READ Operation Forwarded to Device
+### Device Read
 
-Python's `OperationHandler` forwarded `READ` commands from the event bus to the
-device via Wakaama, and published the result as an `OVERWRITE` event. Rust's
-command socket does not support device-targeted reads; `read devices` returns
-the accumulated in-memory state from `/dp` pushes.
+Rust forwards `read` commands to the device and publishes an `overwrite` event,
+like Python (see "Device read" in section 9). These details differ from Python:
+
+- Rust decodes unknown objects and resources leniently. It skips what it does
+  not know. Python fails the read.
+- After a read with an ID path, the state holds number keys (`32765`, `0`),
+  not names. Python does the same.
+- A name path keeps the resource ID 0. Python drops it because of a bug.
+- A 5.03 reply is answered as "unreachable".
+- A reply that is not SenML (for example TLV) comes back without `payload`.
+- Rust skips resource instances with an ID of 1024 or more (for reads and
+  `/dp`). This limits the size of the resource arrays.
 
 ### IPC Request Batching
 
