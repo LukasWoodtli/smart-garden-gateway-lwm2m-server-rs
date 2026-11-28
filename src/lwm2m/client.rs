@@ -8,7 +8,7 @@
 //!   [`BlockReadLayer`] — client side of RFC 7959 Block2: fetches the
 //!     remaining blocks of a large GET response.
 //!   [`BlockWriteLayer`] — client side of RFC 7959 Block1: splits oversized
-//!     PUT payloads into per-block exchanges through the inner service.
+//!     PUT and POST payloads into per-block exchanges through the inner service.
 //!   [`ExchangeService`] — one confirmable request/ACK exchange with RFC 7252
 //!     retransmission. ACKs are routed in by the server's receive loop via
 //!     the shared [`AckMap`].
@@ -273,8 +273,8 @@ async fn await_separate_response(
 
 // ── Block-wise write layer ────────────────────────────────────────────────────
 
-/// Tower service implementing the client side of RFC 7959 Block1: PUT
-/// payloads above [`BLOCK_THRESHOLD`] are sent as a sequence of exchanges,
+/// Tower service implementing the client side of RFC 7959 Block1: PUT and
+/// POST payloads above [`BLOCK_THRESHOLD`] are sent as a sequence of exchanges,
 /// honoring the device's SZX negotiation in its Continue responses (§2.5).
 /// All other requests pass through unchanged.
 #[derive(Clone)]
@@ -296,8 +296,11 @@ where
     }
 
     fn call(&mut self, ex: Exchange) -> Self::Future {
-        let is_write = ex.packet.header.code == MessageClass::Request(Method::Put)
-            && !ex.packet.payload.is_empty();
+        let carries_payload = matches!(
+            ex.packet.header.code,
+            MessageClass::Request(Method::Put | Method::Post)
+        );
+        let is_write = carries_payload && !ex.packet.payload.is_empty();
         if !is_write {
             return Box::pin(self.inner.call(ex));
         }
@@ -393,7 +396,7 @@ where
         let mut packet = blocks.template.clone();
         packet.add_option_as(CoapOption::Block1, block1);
         packet.payload = blocks.payload[offset..end].to_vec();
-        debug!(%addr, op_id, block_num, more, bytes = end - offset, "Block1 PUT");
+        debug!(%addr, op_id, block_num, more, bytes = end - offset, "Block1 request");
 
         let ack = send_block(inner, addr, op_id, packet).await?;
 
@@ -1225,6 +1228,29 @@ mod tests {
             .unwrap();
 
         assert_eq!(payload_sizes(&calls), [1024, 1024, 952]);
+    }
+
+    #[tokio::test]
+    async fn large_post_is_sent_block_wise() {
+        let mock = MockDevice::new(Status::Changed);
+        let calls = Arc::clone(&mock.calls);
+        let mut svc = BlockWriteLayer.layer(mock);
+        let mut post = put_packet(&vec![2u8; 1500]);
+        post.header.code = MessageClass::Request(Method::Post);
+
+        svc.ready()
+            .await
+            .unwrap()
+            .call(exchange(post, any_peer()))
+            .await
+            .unwrap();
+
+        assert_eq!(payload_sizes(&calls), [1024, 476]);
+        assert!(calls
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|p| p.header.code == MessageClass::Request(Method::Post)));
     }
 
     #[tokio::test]
