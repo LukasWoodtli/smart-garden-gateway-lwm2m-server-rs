@@ -430,9 +430,29 @@ async fn accept_packet(
             }
         }
         Err(e) => {
-            error!("UDP recv error: {e}");
+            match recv_error_backoff(e.kind()) {
+                None => debug!("UDP recv error: {e}"),
+                Some(backoff) => {
+                    error!("UDP recv error: {e}");
+                    tokio::time::sleep(backoff).await;
+                }
+            }
             None
         }
+    }
+}
+
+/// Pause after a receive error that can repeat at once (for example a lost
+/// interface), so the loop does not spin and flood the log.
+const RECV_ERROR_BACKOFF: Duration = Duration::from_millis(100);
+
+/// Linux reports ICMP errors for earlier sends (port unreachable) on the
+/// next receive; those need no pause.
+fn recv_error_backoff(kind: std::io::ErrorKind) -> Option<Duration> {
+    use std::io::ErrorKind::{ConnectionRefused, ConnectionReset};
+    match kind {
+        ConnectionRefused | ConnectionReset => None,
+        _ => Some(RECV_ERROR_BACKOFF),
     }
 }
 
@@ -1851,6 +1871,18 @@ mod tests {
         assert_eq!(rst.header.get_type(), MessageType::Reset);
         assert_eq!(rst.header.message_id, 0x0050);
         cancel.cancel();
+    }
+
+    #[test]
+    fn only_persistent_recv_errors_back_off() {
+        use std::io::ErrorKind;
+        // ICMP errors for earlier sends are reported on the next receive.
+        assert_eq!(recv_error_backoff(ErrorKind::ConnectionRefused), None);
+        assert_eq!(recv_error_backoff(ErrorKind::ConnectionReset), None);
+        assert_eq!(
+            recv_error_backoff(ErrorKind::Other),
+            Some(RECV_ERROR_BACKOFF)
+        );
     }
 
     #[tokio::test]
