@@ -294,7 +294,8 @@ The server uses `sd_notify` to signal systemd:
 <!-- markdownlint-disable line-length -->
 | File | Responsibility |
 | --- | --- |
-| `main.rs` | Startup: logging, config, state restore, task spawning, signal handling |
+| `main.rs` | Binary entry point: calls `logging::init`, `Config::from_args`, and `app::run` |
+| `app.rs` | Startup: state restore, task spawning, signal handling (`app::run`) |
 | `config.rs` | CLI argument parsing (`clap`), `Config` struct, network key loading |
 | `model.rs` | Core data types: `Device`, `ResourcePath`, `LwM2mCommand`, `LwM2mError`, `PendingOperation`, well-known path constants |
 | `registry.rs` | `DeviceRegistry` — thread-safe in-memory store of registered devices; handles register/update/expiry/state/online tracking |
@@ -307,7 +308,7 @@ The server uses `sd_notify` to signal systemd:
 | `lwm2m/client.rs` | Outbound CoAP dispatcher: single sends with retransmission, block-wise writes |
 | `lwm2m/bootstrap.rs` | Bootstrap registry (sessions, approval, cert cache, included set); certificate validation; network-key encryption; SenML+CBOR encoding for bootstrap payloads |
 | `lwm2m/ipso.rs` | `IpsoModel` — loads and queries IPSO object definitions from XML; snake_case name conversion |
-| `logging/` | Structured logging with `tracing`: journal/syslog layer + console formatter |
+| `logging/` | Structured logging with `tracing`: journal/syslog layer + console formatter, `logging::init` |
 | `error.rs` | `Error` enum and `Result` type alias |
 <!-- markdownlint-enable line-length -->
 

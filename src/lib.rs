@@ -7,6 +7,7 @@
 #[cfg(all(target_arch = "mips", panic = "abort"))]
 mod unwind_stubs;
 
+pub mod app;
 pub mod config;
 pub mod error;
 pub mod housekeeping;
