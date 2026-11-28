@@ -25,6 +25,7 @@ use tokio::{
 };
 use tokio_util::sync::CancellationToken;
 use tower::{steer::Steer, util::BoxService, Service, ServiceBuilder, ServiceExt};
+use tower_resilience_cache::{CacheError, CacheLayer, EvictionPolicy};
 use tower_resilience_coalesce::{CoalesceError, CoalesceLayer};
 use tracing::{debug, error, info, warn};
 
@@ -92,6 +93,12 @@ impl From<CoalesceError<ServerError>> for ServerError {
             CoalesceError::LeaderCancelled => ServerError::CoalesceLeaderCancelled,
             CoalesceError::RecvError => ServerError::CoalesceRecv,
         }
+    }
+}
+
+impl From<CacheError<ServerError>> for ServerError {
+    fn from(e: CacheError<ServerError>) -> Self {
+        e.into_inner()
     }
 }
 
@@ -188,6 +195,23 @@ impl Service<InboundMessage> for MessageHandler {
 type CoapService = BoxService<InboundMessage, Reply, ServerError>;
 type CoapFuture = <CoapService as Service<InboundMessage>>::Future;
 
+/// RFC 7252 §4.8.2 EXCHANGE_LIFETIME: how long a completed CON exchange may
+/// still see retransmissions of the same Message ID.
+const COAP_EXCHANGE_LIFETIME: Duration = Duration::from_secs(247);
+
+/// RFC 7252 §4.5 response cache: replays the stored response for a
+/// retransmitted (peer, MID) instead of re-running the handler. Errors are
+/// not cached; FIFO eviction drops the entries closest to expiry.
+fn coap_cache_layer() -> CacheLayer<InboundMessage, DedupKey> {
+    CacheLayer::builder()
+        .name("coap-dedup-cache")
+        .max_size(1024)
+        .ttl(COAP_EXCHANGE_LIFETIME)
+        .eviction_policy(EvictionPolicy::Fifo)
+        .key_extractor(coap_dedup_key)
+        .build()
+}
+
 /// Singleflight per (peer, MID): a duplicate CON arriving while the original
 /// is still being handled waits for the leader's result instead of running
 /// the handler again (RFC 7252 §4.5).
@@ -209,6 +233,8 @@ where
 {
     let requests = ServiceBuilder::new()
         .boxed()
+        .map_err(ServerError::from)
+        .layer(coap_cache_layer())
         .map_err(ServerError::from)
         .layer(coap_coalesce_layer())
         .service(handler.clone());
@@ -521,7 +547,8 @@ async fn handle_bootstrap(
         return Ok(Some(response).into());
     }
 
-    // Every /bs gets an event — assign a stable ID first.
+    // Every new /bs gets an event (the dedup cache answers retransmissions)
+    // — assign a stable ID first.
     let id = bootstrap_registry.ensure_includable_id(&endpoint).await;
     event_sender.send_includable(id, &endpoint, false, false);
     info!(device = %endpoint, id, %addr, activity = "inclusion", "Received device inclusion request");
@@ -1942,5 +1969,124 @@ mod tests {
         assert_eq!(calls.load(Ordering::SeqCst), 2);
         release.notify_one();
         request.await.unwrap().unwrap();
+    }
+
+    // Cache-layer tests exercise the production layer with service_fn mocks.
+
+    #[test]
+    fn cache_error_mapping() {
+        let e: ServerError = CacheError::Inner(ServerError::Handler("x".into())).into();
+        assert!(matches!(e, ServerError::Handler(_)));
+    }
+
+    #[tokio::test]
+    async fn cache_hit_does_not_call_service_again() {
+        let (inner, calls) = counted_service(|_| Ok(Reply::default()));
+        let mut svc = coap_cache_layer().layer(inner);
+        let msg = coalesce_msg("10.0.0.1:5683", 0x0001);
+
+        svc.ready().await.unwrap().call(msg.clone()).await.unwrap();
+        svc.ready().await.unwrap().call(msg).await.unwrap();
+
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn cache_distinct_keys_each_call_service() {
+        let (inner, calls) = counted_service(|_| Ok(Reply::default()));
+        let mut svc = coap_cache_layer().layer(inner);
+
+        for msg in [
+            coalesce_msg("10.0.0.1:5683", 0x0001),
+            coalesce_msg("10.0.0.1:5683", 0x0002),
+            coalesce_msg("10.0.0.2:5683", 0x0001),
+        ] {
+            svc.ready().await.unwrap().call(msg).await.unwrap();
+        }
+
+        assert_eq!(calls.load(Ordering::SeqCst), 3);
+    }
+
+    #[tokio::test]
+    async fn cache_errors_are_not_cached() {
+        let (inner, calls) = counted_service(|_| Err(ServerError::Handler("x".into())));
+        let mut svc = coap_cache_layer().layer(inner);
+        let msg = coalesce_msg("10.0.0.1:5683", 0xABCD);
+
+        let _ = svc.ready().await.unwrap().call(msg.clone()).await;
+        let _ = svc.ready().await.unwrap().call(msg).await;
+
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn cache_entry_expires_after_ttl() {
+        let (inner, calls) = counted_service(|_| Ok(Reply::default()));
+        let short_ttl = CacheLayer::<InboundMessage, DedupKey>::builder()
+            .max_size(16)
+            .ttl(Duration::from_millis(50))
+            .eviction_policy(EvictionPolicy::Fifo)
+            .key_extractor(coap_dedup_key)
+            .build();
+        let mut svc = short_ttl.layer(inner);
+        let msg = coalesce_msg("10.0.0.1:5683", 0xFACE);
+
+        svc.ready().await.unwrap().call(msg.clone()).await.unwrap();
+        svc.ready().await.unwrap().call(msg.clone()).await.unwrap();
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        tokio::time::sleep(Duration::from_millis(100)).await;
+
+        svc.ready().await.unwrap().call(msg).await.unwrap();
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn ack_with_mid_of_cached_request_reaches_handler() {
+        let (inner, calls) = counted_service(|_| Ok(Reply::default()));
+        let mut svc = coap_stack(inner);
+
+        for kind in [
+            MessageType::Confirmable,
+            MessageType::Acknowledgement,
+            MessageType::Reset,
+        ] {
+            let msg = message("10.0.0.1:5683", kind, 7);
+            svc.ready().await.unwrap().call(msg).await.unwrap();
+        }
+
+        assert_eq!(calls.load(Ordering::SeqCst), 3);
+    }
+
+    #[tokio::test]
+    async fn request_with_mid_of_earlier_ack_reaches_handler() {
+        let (inner, calls) = counted_service(|_| Ok(Reply::default()));
+        let mut svc = coap_stack(inner);
+
+        for kind in [MessageType::Acknowledgement, MessageType::Confirmable] {
+            let msg = message("10.0.0.1:5683", kind, 7);
+            svc.ready().await.unwrap().call(msg).await.unwrap();
+        }
+
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn retransmitted_approved_bootstrap_gets_cached_ack() {
+        let (ctx, _tmp, _rx) = test_ctx().await;
+        approve(&ctx, "bs-device").await;
+        let mut svc = coap_service(ctx);
+        let msg = InboundMessage {
+            addr: peer(),
+            packet: bootstrap_packet("bs-device", 0x0021),
+        };
+
+        let first = svc.ready().await.unwrap().call(msg.clone()).await.unwrap();
+        let again = svc.ready().await.unwrap().call(msg).await.unwrap();
+
+        assert!(first.take_follow_up().is_some());
+        assert!(again.take_follow_up().is_none(), "write phase starts once");
+        let again = again.response.expect("a lost ACK must be sent again");
+        assert_eq!(first.response.unwrap().bytes, again.bytes);
     }
 }
