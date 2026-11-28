@@ -4,6 +4,7 @@
 
 pub mod ack_map;
 pub mod block;
+pub mod block1;
 pub mod bootstrap;
 pub mod client;
 pub mod dedup_cache;
