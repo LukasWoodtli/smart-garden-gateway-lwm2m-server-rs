@@ -100,6 +100,9 @@ pub enum ClientError {
     /// The device answered the final Block1 block with 2.31 Continue.
     #[error("Unexpected 2.31 Continue on final block")]
     UnexpectedContinue,
+    /// The device acknowledged a different Block1 block than the one sent.
+    #[error("Device acknowledged the wrong Block1 block")]
+    InvalidBlock1,
     /// A Block2 response carried the wrong block or grew too large.
     #[error("Invalid Block2 response")]
     InvalidBlock2,
@@ -340,6 +343,11 @@ where
                             .get_first_option_as::<BlockValue>(CoapOption::Block1)
                             .and_then(|x| x.ok())
                         {
+                            if dev_block.num as usize != block_num {
+                                warn!(%addr, op_id, block_num, acked = dev_block.num,
+                                    "Block write: device acknowledged another block");
+                                return Err(ClientError::InvalidBlock1);
+                            }
                             if dev_block.size() < block_size {
                                 info!(%addr, op_id, old_size = block_size, new_size = dev_block.size(),
                                     "Block write: device negotiated smaller block size");
@@ -595,6 +603,7 @@ async fn dispatch_op(
         }
         Err(ClientError::Reset)
         | Err(ClientError::UnexpectedContinue)
+        | Err(ClientError::InvalidBlock1)
         | Err(ClientError::InvalidBlock2) => Err(LwM2mError::CoapError {
             class: 5,
             detail: 0,
@@ -899,6 +908,8 @@ mod tests {
         always_continue: bool,
         /// Indices of calls that get no answer (exchange timeout).
         lost_calls: Vec<usize>,
+        /// Acknowledge every block as block 0 (a confused device).
+        ack_block_zero: bool,
     }
 
     impl MockDevice {
@@ -909,6 +920,7 @@ mod tests {
                 final_status,
                 always_continue: false,
                 lost_calls: Vec::new(),
+                ack_block_zero: false,
             }
         }
     }
@@ -947,9 +959,14 @@ mod tests {
                 Some(b) if b.more || self.always_continue => {
                     ack.header.code = MessageClass::Response(Status::Continue);
                     let size = self.negotiate.unwrap_or_else(|| b.size());
+                    let num = if self.ack_block_zero {
+                        0
+                    } else {
+                        b.num as usize
+                    };
                     ack.add_option_as(
                         CoapOption::Block1,
-                        BlockValue::new(b.num as usize, b.more, size).unwrap(),
+                        BlockValue::new(num, b.more, size).unwrap(),
                     );
                 }
                 _ => ack.header.code = MessageClass::Response(self.final_status),
@@ -1103,6 +1120,24 @@ mod tests {
             calls.lock().unwrap().len(),
             BLOCK_RESUME_ATTEMPTS as usize + 2
         );
+    }
+
+    #[tokio::test]
+    async fn continue_for_other_block_is_an_error() {
+        let mut mock = MockDevice::new(Status::Changed);
+        mock.ack_block_zero = true;
+        let calls = Arc::clone(&mock.calls);
+        let mut svc = BlockWriteLayer.layer(mock);
+
+        let result = svc
+            .ready()
+            .await
+            .unwrap()
+            .call(exchange(put_packet(&vec![7u8; 3600]), any_peer()))
+            .await;
+
+        assert!(matches!(result, Err(ClientError::InvalidBlock1)));
+        assert_eq!(calls.lock().unwrap().len(), 2, "stops at the mismatch");
     }
 
     #[tokio::test]
