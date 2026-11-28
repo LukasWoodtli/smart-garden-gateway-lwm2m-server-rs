@@ -365,15 +365,7 @@ async fn dispatch_op(
     mut op: PendingOperation,
     event_sender: EventSender,
 ) {
-    // CoAP token: 8 bytes, lower 4 bytes = op id (u32), upper 4 bytes zero.
-    // AtomicU64 is unavailable on 32-bit ARM, so op ids are u32.
-    let token: [u8; 8] = {
-        let mut arr = [0u8; 8];
-        arr[..4].copy_from_slice(&op.id.to_le_bytes());
-        arr
-    };
-
-    let packet = match build_request(&op.command, token) {
+    let packet = match build_request(&op.command, op_token(op.id)) {
         Ok(p) => p,
         Err(e) => {
             warn!(op_id = op.id, "Failed to build CoAP request: {e}");
@@ -413,6 +405,17 @@ async fn dispatch_op(
         }
     };
     let _ = op.response_tx.send(result);
+}
+
+/// CoAP token: lower 4 bytes = op id (u32), upper 4 bytes random.
+/// Op ids restart at 1, so the random part keeps a late ACK from before a
+/// restart from matching a new operation. AtomicU64 is unavailable on 32-bit
+/// ARM, so op ids are u32.
+fn op_token(op_id: u32) -> [u8; 8] {
+    let mut token = [0u8; 8];
+    token[..4].copy_from_slice(&op_id.to_le_bytes());
+    OsRng.fill_bytes(&mut token[4..]);
+    token
 }
 
 fn build_request(command: &LwM2mCommand, token: [u8; 8]) -> Result<Packet> {
@@ -530,6 +533,18 @@ mod tests {
                 tokio::time::sleep(Duration::from_millis(1)).await;
             }
         });
+    }
+
+    #[test]
+    fn op_token_carries_op_id_and_random_bytes() {
+        let first = op_token(0x0102_0304);
+        let second = op_token(0x0102_0304);
+
+        assert_eq!(first[..4], 0x0102_0304u32.to_le_bytes());
+        assert_eq!(second[..4], first[..4]);
+        // Op ids restart at 1; a late ACK from before a restart must not
+        // match a new operation with the same id.
+        assert_ne!(first[4..], second[4..]);
     }
 
     #[tokio::test]
