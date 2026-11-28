@@ -22,7 +22,7 @@ use std::{
 
 use coap_lite::{
     block_handler::{BlockHandler, BlockHandlerConfig, BlockValue},
-    CoapOption, CoapRequest, Packet,
+    CoapOption, CoapRequest, MessageClass, Packet,
 };
 use tower::{Layer, Service};
 use tracing::error;
@@ -82,6 +82,10 @@ where
     }
 
     fn call(&mut self, msg: InboundMessage) -> Self::Future {
+        // Separate responses from the device are not requests to reassemble.
+        if !matches!(msg.packet.header.code, MessageClass::Request(_)) {
+            return Box::pin(self.inner.call(msg));
+        }
         let addr = msg.addr;
         let block_handler = Arc::clone(&self.block_handler);
         let mut request = CoapRequest::from_packet(msg.packet, addr);
@@ -453,5 +457,20 @@ mod tests {
 
         assert_eq!(response_code(&resp), "5.00");
         assert!(captured.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn separate_response_passes_through_unchanged() {
+        let inner = CreatedService::default();
+        let captured = Arc::clone(&inner.0);
+        let mut svc = BlockService::new(inner, block_handler_config());
+        let mut msg = make_post(b"response body", None, 46);
+        msg.packet.header.code = MessageClass::Response(ResponseType::Content);
+        msg.packet
+            .add_option_as(CoapOption::Block2, BlockValue::new(0, true, 16).unwrap());
+
+        svc.call(msg).await.unwrap();
+
+        assert_eq!(*captured.lock().unwrap(), b"response body");
     }
 }

@@ -5,11 +5,12 @@
 //! Downlink exchanges waiting for the device's answer.
 //!
 //! The client service stack registers each exchange here; the server's
-//! receive loop completes it when the device's ACK or RST arrives.
+//! receive loop completes it when the device's ACK, RST or separate response
+//! arrives.
 
 use std::{collections::HashMap, net::SocketAddr, sync::Arc};
 
-use coap_lite::Packet;
+use coap_lite::{MessageClass, Packet};
 use tokio::sync::{oneshot, Mutex};
 
 use super::token_array;
@@ -17,10 +18,16 @@ use super::token_array;
 /// Exchanges keyed by (device address, Message ID). Matching on Message ID
 /// keeps a late duplicate ACK of an earlier block from completing the
 /// current one; the address keeps another peer from completing an exchange.
+/// Separate responses (RFC 7252 §5.2.2) carry a new Message ID and are
+/// matched by (device address, token) instead.
 #[derive(Clone, Default)]
 pub struct AckMap {
     acks: Arc<Mutex<HashMap<(SocketAddr, u16), PendingAck>>>,
+    responses: Arc<Mutex<ResponseWaiters>>,
 }
+
+/// Exchanges waiting for a separate response, by (device address, token).
+type ResponseWaiters = HashMap<(SocketAddr, [u8; 8]), oneshot::Sender<Packet>>;
 
 /// An exchange waiting for its ACK. A piggybacked response must also carry
 /// the request token (RFC 7252 §5.3.2).
@@ -51,13 +58,19 @@ impl AckMap {
         self.acks.lock().await.remove(&(addr, mid));
     }
 
-    /// Hands a device ACK to its exchange. Spurious, duplicate or foreign
-    /// ACKs find no matching exchange; then this returns false.
+    /// Hands a device ACK to its exchange. An empty ACK (separate response
+    /// follows) carries no token and is matched by Message ID only.
+    /// Spurious, duplicate or foreign ACKs find no matching exchange; then
+    /// this returns false.
     pub async fn complete_ack(&self, addr: SocketAddr, ack: Packet) -> bool {
         let key = (addr, ack.header.message_id);
         let token = token_array(ack.get_token());
+        let empty = ack.header.code == MessageClass::Empty;
         let mut acks = self.acks.lock().await;
-        if !acks.get(&key).is_some_and(|pending| pending.token == token) {
+        if !acks
+            .get(&key)
+            .is_some_and(|pending| empty || pending.token == token)
+        {
             return false;
         }
         acks.remove(&key)
@@ -70,9 +83,32 @@ impl AckMap {
         self.acks.lock().await.remove(&(addr, mid)).is_some()
     }
 
+    /// Registers an exchange for a separate response with `token`.
+    pub async fn expect_response(
+        &self,
+        addr: SocketAddr,
+        token: [u8; 8],
+    ) -> oneshot::Receiver<Packet> {
+        let (tx, rx) = oneshot::channel();
+        self.responses.lock().await.insert((addr, token), tx);
+        rx
+    }
+
+    /// Removes an exchange that no longer waits for a separate response.
+    pub async fn forget_response(&self, addr: SocketAddr, token: [u8; 8]) {
+        self.responses.lock().await.remove(&(addr, token));
+    }
+
+    /// Hands a separate response to its exchange; false if none waits.
+    pub async fn complete_response(&self, addr: SocketAddr, response: Packet) -> bool {
+        let key = (addr, token_array(response.get_token()));
+        let waiter = self.responses.lock().await.remove(&key);
+        waiter.is_some_and(|tx| tx.send(response).is_ok())
+    }
+
     /// True if no exchange is waiting.
     pub async fn is_empty(&self) -> bool {
-        self.acks.lock().await.is_empty()
+        self.acks.lock().await.is_empty() && self.responses.lock().await.is_empty()
     }
 
     /// Message IDs of the exchanges waiting for `addr`.
