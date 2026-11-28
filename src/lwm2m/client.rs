@@ -31,6 +31,7 @@ use coap_lite::{
     block_handler::BlockValue, CoapOption, MessageClass, MessageType, Packet,
     RequestType as Method, ResponseType as Status,
 };
+use rand_core::{OsRng, RngCore};
 use tokio::{
     net::UdpSocket,
     sync::{mpsc, oneshot},
@@ -123,7 +124,9 @@ impl ExchangeService {
         Self {
             socket,
             acks,
-            mid_counter: Arc::new(AtomicU16::new(1)),
+            // Random start (as in Wakaama), so MIDs from before a restart are
+            // not reused within the device's dedup window.
+            mid_counter: Arc::new(AtomicU16::new(OsRng.next_u32() as u16)),
         }
     }
 
@@ -527,6 +530,18 @@ mod tests {
                 tokio::time::sleep(Duration::from_millis(1)).await;
             }
         });
+    }
+
+    #[tokio::test]
+    async fn exchange_services_start_at_random_message_ids() {
+        let mut first_mids = Vec::new();
+        for _ in 0..4 {
+            let (svc, _acks, _peer) = exchange_service().await;
+            first_mids.push(svc.next_mid());
+        }
+        // After a restart, reused MIDs would be dropped as duplicates (or
+        // answered from the device's dedup cache).
+        assert!(first_mids.windows(2).any(|w| w[0] != w[1]));
     }
 
     #[tokio::test]
