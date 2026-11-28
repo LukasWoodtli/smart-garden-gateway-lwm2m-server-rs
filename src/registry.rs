@@ -5,7 +5,10 @@
 use std::{
     collections::HashMap,
     net::SocketAddr,
-    sync::Arc,
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc,
+    },
     time::{SystemTime, UNIX_EPOCH},
 };
 
@@ -37,6 +40,7 @@ struct RegistryInner {
 #[derive(Clone)]
 pub struct DeviceRegistry {
     inner: Arc<RwLock<RegistryInner>>,
+    snapshot_version: Arc<AtomicU64>,
 }
 
 impl Default for DeviceRegistry {
@@ -54,6 +58,7 @@ impl DeviceRegistry {
                 by_addr: HashMap::new(),
                 next_id: 1,
             })),
+            snapshot_version: Arc::new(AtomicU64::new(0)),
         }
     }
 
@@ -268,12 +273,19 @@ impl DeviceRegistry {
 
     /// Snapshot all registered devices for persistence.
     pub async fn snapshot(&self) -> Vec<DeviceSnapshot> {
+        self.snapshot_with_version().await.1
+    }
+
+    /// Snapshot plus a version that grows with every snapshot. It is taken
+    /// under the registry lock, so a higher version never holds older state.
+    pub async fn snapshot_with_version(&self) -> (u64, Vec<DeviceSnapshot>) {
         let inner = self.inner.read().await;
+        let version = self.snapshot_version.fetch_add(1, Ordering::Relaxed) + 1;
         let now_unix = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
             .as_secs();
-        inner
+        let devices = inner
             .by_id
             .values()
             .map(|dev| {
@@ -291,7 +303,8 @@ impl DeviceRegistry {
                     end_of_life: now_unix + remaining as u64,
                 }
             })
-            .collect()
+            .collect();
+        (version, devices)
     }
 
     /// Restore devices from persisted snapshots.
@@ -389,5 +402,31 @@ fn json_merge(target: &mut serde_json::Value, source: serde_json::Value) {
                 *entry = v;
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn later_snapshots_get_higher_versions() {
+        let registry = DeviceRegistry::new();
+        let (first, _) = registry.snapshot_with_version().await;
+        registry
+            .register(
+                "ep".to_owned(),
+                "[::1]:5683".parse().unwrap(),
+                60,
+                Vec::new(),
+                HashMap::new(),
+                "1.1".to_owned(),
+                "U".to_owned(),
+            )
+            .await;
+        let (second, devices) = registry.snapshot_with_version().await;
+
+        assert!(second > first);
+        assert_eq!(devices.len(), 1);
     }
 }

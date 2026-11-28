@@ -5,22 +5,43 @@
 use std::{
     collections::HashMap,
     path::{Path, PathBuf},
+    sync::{Arc, Mutex},
     time::{SystemTime, UNIX_EPOCH},
 };
 
 use tracing::warn;
 
-use crate::registry::DeviceSnapshot;
+use crate::registry::{DeviceRegistry, DeviceSnapshot};
 
 pub struct PersistenceStore {
     dir: PathBuf,
     session_to: String,
+    /// Version of the last registry snapshot written.
+    registry_version: Mutex<u64>,
 }
 
 impl PersistenceStore {
     pub fn new(dir: PathBuf, server_uri: &str) -> Self {
         let session_to = extract_ipv6_from_uri(server_uri);
-        Self { dir, session_to }
+        Self {
+            dir,
+            session_to,
+            registry_version: Mutex::new(0),
+        }
+    }
+
+    /// Saves a registry snapshot unless a newer one was written already, so
+    /// background saves that finish out of order cannot restore old state.
+    pub fn save_registry_version(&self, version: u64, snapshots: &[DeviceSnapshot]) {
+        let mut written = self
+            .registry_version
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if version <= *written {
+            return;
+        }
+        self.save_registry(snapshots);
+        *written = version;
     }
 
     pub fn save_registry(&self, snapshots: &[DeviceSnapshot]) {
@@ -262,6 +283,17 @@ fn write_atomic(path: &Path, data: &[u8]) -> std::io::Result<()> {
     std::fs::rename(&tmp, path)
 }
 
+/// Saves the current registry state in the background.
+pub fn spawn_registry_save(registry: DeviceRegistry, store: Arc<PersistenceStore>) {
+    tokio::spawn(async move {
+        let (version, snapshots) = registry.snapshot_with_version().await;
+        let _ = tokio::task::spawn_blocking(move || {
+            store.save_registry_version(version, &snapshots);
+        })
+        .await;
+    });
+}
+
 fn extract_ipv6_from_uri(uri: &str) -> String {
     // coap://[fc00::6:100:0:0] → fc00::6:100:0:0
     if let (Some(start), Some(end)) = (uri.find('['), uri.find(']')) {
@@ -294,6 +326,34 @@ mod tests {
             0,
             0,
         ))
+    }
+
+    fn snapshot_of(id: u32, endpoint: &str) -> DeviceSnapshot {
+        DeviceSnapshot {
+            id,
+            endpoint: endpoint.to_owned(),
+            addr: ipv6_addr("fc00::6:94bb:aec0:1f6", 20192),
+            lifetime: 86400,
+            objects: Vec::new(),
+            object_versions: HashMap::new(),
+            lwm2m_version: "1.1".to_owned(),
+            binding_mode: "U".to_owned(),
+            end_of_life: unix_now() + 86400,
+        }
+    }
+
+    #[test]
+    fn older_registry_version_does_not_overwrite_newer() {
+        let tmp = TempDir::new().unwrap();
+        let store = make_store(&tmp);
+
+        // Two background saves that finish out of order.
+        store.save_registry_version(2, &[snapshot_of(2, "newer")]);
+        store.save_registry_version(1, &[snapshot_of(1, "older")]);
+
+        let loaded = store.load_registry();
+        assert_eq!(loaded.len(), 1);
+        assert_eq!(loaded[0].endpoint, "newer");
     }
 
     #[test]

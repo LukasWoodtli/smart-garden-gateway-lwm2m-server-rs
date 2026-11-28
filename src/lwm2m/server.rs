@@ -37,7 +37,7 @@ use crate::{
         ipso::{IpsoModel, SharedIpso},
     },
     model::{LwM2mCommand, PendingOperation, FACTORY_RESET_PATH},
-    persistence::PersistenceStore,
+    persistence::{spawn_registry_save, PersistenceStore},
     registry::DeviceRegistry,
 };
 
@@ -688,11 +688,7 @@ async fn handle_delete(
     info!(device = %endpoint, activity = "connection-status", "Device is offline");
     info!(device = %endpoint, activity = "registration", "Device deregistered");
 
-    let snapshots = ctx.registry.snapshot().await;
-    let ps = Arc::clone(&ctx.persistence);
-    tokio::spawn(async move {
-        let _ = tokio::task::spawn_blocking(move || ps.save_registry(&snapshots)).await;
-    });
+    spawn_registry_save(ctx.registry.clone(), Arc::clone(&ctx.persistence));
 
     Ok(Some(response))
 }
@@ -988,8 +984,7 @@ async fn handle_registration(
             tokio::time::sleep(Duration::from_secs(10)).await;
             registry.remove_by_addr(addr).await;
             info!(device = %ep, activity = "registration", "Device disconnected after factory reset");
-            let snapshots = registry.snapshot().await;
-            let _ = tokio::task::spawn_blocking(move || ps.save_registry(&snapshots)).await;
+            spawn_registry_save(registry, ps);
         });
 
         let follow_up = dispatch(coap_dispatch_tx, factory_reset);
@@ -998,11 +993,7 @@ async fn handle_registration(
 
     info!(activity = "registration", device = %endpoint, "Device registered");
 
-    let snapshots = registry.snapshot().await;
-    let ps = Arc::clone(persistence);
-    tokio::spawn(async move {
-        let _ = tokio::task::spawn_blocking(move || ps.save_registry(&snapshots)).await;
-    });
+    spawn_registry_save(registry.clone(), Arc::clone(persistence));
 
     Ok(Some(response).into())
 }

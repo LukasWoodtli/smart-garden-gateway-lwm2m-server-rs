@@ -418,14 +418,14 @@ async fn handle_exclusion(device: &str, ctx: &IpcCtx) -> serde_json::Value {
     }
 
     let included = ctx.bootstrap_registry.included_list().await;
-    let snapshots = ctx.registry.snapshot().await;
+    let (version, snapshots) = ctx.registry.snapshot_with_version().await;
     let ps = Arc::clone(&ctx.persistence);
     let ep = device.to_owned();
     tokio::spawn(async move {
         let _ = tokio::task::spawn_blocking(move || {
             ps.save_included(&included);
             ps.delete_device_state(&ep);
-            ps.save_registry(&snapshots);
+            ps.save_registry_version(version, &snapshots);
         })
         .await;
     });
