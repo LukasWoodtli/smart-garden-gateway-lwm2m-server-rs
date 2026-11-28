@@ -77,6 +77,9 @@ const BLOCK_SZX: u8 = 6;
 /// blocks needed) or 4.08 (transfer state lost).
 const BLOCK_RESTARTS: u32 = 2;
 
+/// Restarts of a Block2 read after the resource changed between blocks.
+const BLOCK2_RESTARTS: u32 = 1;
+
 /// Upper bound for a response body reassembled from Block2 chunks.
 const MAX_BLOCK2_BODY: usize = 64 * 1024;
 
@@ -534,28 +537,71 @@ where
 
         Box::pin(async move {
             let mut response = first.await?;
-            let Some(mut block) = block2(&response) else {
+            let Some(first_block) = block2(&response) else {
                 return Ok(response);
             };
-            let mut body = std::mem::take(&mut response.payload);
-            while block.more {
-                let next = block.num as usize + 1;
-                let follow_up = block2_request(&request, next, block.size())?;
-                let chunk = send_block(&mut inner, addr, op_id, follow_up).await?;
-                block = block2(&chunk)
-                    .filter(|b| b.num as usize == next)
-                    .ok_or(ClientError::InvalidBlock2)?;
-                body.extend_from_slice(&chunk.payload);
-                if body.len() > MAX_BLOCK2_BODY {
-                    return Err(ClientError::InvalidBlock2);
+            let read = Read {
+                addr,
+                op_id,
+                request: &request,
+            };
+            for restart in 0..=BLOCK2_RESTARTS {
+                if let Some(body) = read_blocks(&mut inner, &read, &mut response).await? {
+                    debug!(%addr, op_id, bytes = body.len(), "Block2 read complete");
+                    response.clear_option(CoapOption::Block2);
+                    response.payload = body;
+                    return Ok(response);
+                }
+                if restart < BLOCK2_RESTARTS {
+                    // The resource changed during the read: start again.
+                    let block0 = block2_request(&request, 0, first_block.size())?;
+                    response = send_block(&mut inner, addr, op_id, block0).await?;
                 }
             }
-            debug!(%addr, op_id, bytes = body.len(), "Block2 read complete");
-            response.clear_option(CoapOption::Block2);
-            response.payload = body;
-            Ok(response)
+            Err(ClientError::InvalidBlock2)
         })
     }
+}
+
+/// A GET whose response is read block by block.
+struct Read<'a> {
+    addr: SocketAddr,
+    op_id: u32,
+    request: &'a Packet,
+}
+
+/// Collects the body starting with `first` (a block-0 response). Returns
+/// None if the ETag changed between blocks (RFC 7959 §2.4): the parts would
+/// come from different versions of the resource.
+async fn read_blocks<S>(
+    inner: &mut S,
+    read: &Read<'_>,
+    first: &mut Packet,
+) -> std::result::Result<Option<Vec<u8>>, ClientError>
+where
+    S: Service<Exchange, Response = Packet, Error = ClientError>,
+{
+    let mut block = block2(first)
+        .filter(|b| b.num == 0)
+        .ok_or(ClientError::InvalidBlock2)?;
+    let etag = first.get_option(CoapOption::ETag).cloned();
+    let mut body = std::mem::take(&mut first.payload);
+    while block.more {
+        let next = block.num as usize + 1;
+        let follow_up = block2_request(read.request, next, block.size())?;
+        let chunk = send_block(inner, read.addr, read.op_id, follow_up).await?;
+        block = block2(&chunk)
+            .filter(|b| b.num as usize == next)
+            .ok_or(ClientError::InvalidBlock2)?;
+        if chunk.get_option(CoapOption::ETag).cloned() != etag {
+            return Ok(None);
+        }
+        body.extend_from_slice(&chunk.payload);
+        if body.len() > MAX_BLOCK2_BODY {
+            return Err(ClientError::InvalidBlock2);
+        }
+    }
+    Ok(Some(body))
 }
 
 /// The Block2 option of a 2.05 Content response, if any.
@@ -1513,6 +1559,8 @@ mod tests {
         calls: Arc<StdMutex<Vec<Packet>>>,
         /// Answer follow-ups with this block number instead of the requested.
         wrong_num: Option<usize>,
+        /// ETag of the answer to each call; the resource changes when it does.
+        etags: Vec<u8>,
     }
 
     impl MockBlock2Device {
@@ -1522,6 +1570,7 @@ mod tests {
                 block_size: 16,
                 calls: Arc::new(StdMutex::new(Vec::new())),
                 wrong_num: None,
+                etags: Vec::new(),
             }
         }
     }
@@ -1540,7 +1589,12 @@ mod tests {
         }
 
         fn call(&mut self, ex: Exchange) -> Self::Future {
-            self.calls.lock().unwrap().push(ex.packet.clone());
+            let index = {
+                let mut calls = self.calls.lock().unwrap();
+                calls.push(ex.packet.clone());
+                calls.len() - 1
+            };
+            let etag = self.etags.get(index).copied();
             let requested = ex
                 .packet
                 .get_first_option_as::<BlockValue>(CoapOption::Block2)
@@ -1563,6 +1617,9 @@ mod tests {
                 BlockValue::new(num, more, self.block_size).unwrap(),
             );
             ack.payload = self.body[start..end].to_vec();
+            if let Some(etag) = etag {
+                ack.add_option(CoapOption::ETag, vec![etag]);
+            }
             Box::pin(std::future::ready(Ok(ack)))
         }
     }
@@ -1617,6 +1674,52 @@ mod tests {
     async fn block2_with_unexpected_block_number_is_an_error() {
         let mut mock = MockBlock2Device::new(vec![1u8; 50]);
         mock.wrong_num = Some(0);
+        let mut svc = BlockReadLayer.layer(mock);
+
+        let result = svc
+            .ready()
+            .await
+            .unwrap()
+            .call(exchange(get_packet(), any_peer()))
+            .await;
+
+        assert!(matches!(result, Err(ClientError::InvalidBlock2)));
+    }
+
+    #[tokio::test]
+    async fn block2_read_restarts_when_resource_changes() {
+        let body: Vec<u8> = (0..50u8).collect();
+        let mut mock = MockBlock2Device::new(body.clone());
+        // Block 1 already comes from a new version (ETag 2).
+        mock.etags = vec![1, 2, 2, 2, 2, 2];
+        let calls = Arc::clone(&mock.calls);
+        let mut svc = BlockReadLayer.layer(mock);
+
+        let response = svc
+            .ready()
+            .await
+            .unwrap()
+            .call(exchange(get_packet(), any_peer()))
+            .await
+            .unwrap();
+
+        assert_eq!(response.payload, body);
+        let nums: Vec<usize> = calls
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|p| {
+                p.get_first_option_as::<BlockValue>(CoapOption::Block2)
+                    .map_or(0, |b| b.unwrap().num as usize)
+            })
+            .collect();
+        assert_eq!(nums, [0, 1, 0, 1, 2, 3], "read starts again at block 0");
+    }
+
+    #[tokio::test]
+    async fn block2_read_fails_when_resource_keeps_changing() {
+        let mut mock = MockBlock2Device::new(vec![1u8; 50]);
+        mock.etags = (0..20).collect();
         let mut svc = BlockReadLayer.layer(mock);
 
         let result = svc
