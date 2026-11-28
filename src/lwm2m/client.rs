@@ -16,6 +16,7 @@
 //! channel with the decoded result.
 
 use std::{
+    collections::HashMap,
     future::Future,
     net::SocketAddr,
     pin::Pin,
@@ -52,6 +53,10 @@ use super::{server::DispatchRequest, set_tclass, token_array, AckMap, TC_ENCRYPT
 /// CoAP retransmission constants (RFC 7252 defaults).
 const ACK_TIMEOUT_MS: u64 = 2_000;
 const MAX_RETRANSMIT: u8 = 3;
+
+/// Upper bound for downlink exchanges open at the same time, over all
+/// devices; each device gets one at a time (RFC 7252 NSTART=1).
+const MAX_CONCURRENT_EXCHANGES: usize = 32;
 
 /// How long to wait for a separate response after an empty ACK. Matches the
 /// Python server's Wakaama build (LWM2M_COAP_SEPARATE_TIMEOUT=22): the P14
@@ -105,6 +110,7 @@ pub type CoapClientService = BoxCloneService<Exchange, Packet, ClientError>;
 pub fn coap_client_service(socket: Arc<UdpSocket>, acks: AckMap) -> CoapClientService {
     ServiceBuilder::new()
         .boxed_clone()
+        .concurrency_limit(MAX_CONCURRENT_EXCHANGES)
         .layer(BlockWriteLayer)
         .service(ExchangeService::new(socket, acks))
 }
@@ -377,6 +383,7 @@ pub async fn run(
     cancel: CancellationToken,
 ) -> Result<()> {
     let service = coap_client_service(socket, acks);
+    let mut queues: HashMap<SocketAddr, mpsc::UnboundedSender<PendingOperation>> = HashMap::new();
 
     loop {
         tokio::select! {
@@ -385,18 +392,39 @@ pub async fn run(
                 return Ok(());
             }
             Some(req) = dispatch_rx.recv() => {
+                let queue = queues.entry(req.addr).or_insert_with(|| {
+                    spawn_device_worker(service.clone(), registry.clone(), req.addr, event_sender.clone())
+                });
                 for op in req.ops {
-                    tokio::spawn(dispatch_op(
-                        service.clone(),
-                        registry.clone(),
-                        req.addr,
-                        op,
-                        event_sender.clone(),
-                    ));
+                    let _ = queue.send(op);
                 }
             }
         }
     }
+}
+
+/// Starts the worker that sends the operations for one device one after
+/// another (RFC 7252 NSTART=1), in the order they were queued.
+fn spawn_device_worker(
+    service: CoapClientService,
+    registry: DeviceRegistry,
+    addr: SocketAddr,
+    event_sender: EventSender,
+) -> mpsc::UnboundedSender<PendingOperation> {
+    let (queue, mut ops) = mpsc::unbounded_channel();
+    tokio::spawn(async move {
+        while let Some(op) = ops.recv().await {
+            dispatch_op(
+                service.clone(),
+                registry.clone(),
+                addr,
+                op,
+                event_sender.clone(),
+            )
+            .await;
+        }
+    });
+    queue
 }
 
 /// Send one operation through the client service stack and complete its
@@ -929,5 +957,90 @@ mod tests {
                 detail: 4
             })
         ));
+    }
+
+    // ── Dispatch driver ──────────────────────────────────────────────────────
+
+    fn read_op(id: u32) -> PendingOperation {
+        let (response_tx, _) = oneshot::channel();
+        let read = LwM2mCommand::Read {
+            path: crate::model::ResourcePath {
+                object_id: 3,
+                instance_id: 0,
+                resource_id: id as u16,
+            },
+        };
+        PendingOperation::new(id, read, response_tx)
+    }
+
+    async fn recv_request(device: &UdpSocket, wait: Duration) -> Option<Packet> {
+        let mut buf = [0u8; 1500];
+        let (len, _) = tokio::time::timeout(wait, device.recv_from(&mut buf))
+            .await
+            .ok()?
+            .ok()?;
+        Packet::from_bytes(&buf[..len]).ok()
+    }
+
+    fn content_ack(request: &Packet) -> Packet {
+        let mut ack = Packet::new();
+        ack.header.set_type(MessageType::Acknowledgement);
+        ack.header.code = MessageClass::Response(Status::Content);
+        ack.header.message_id = request.header.message_id;
+        ack.set_token(request.get_token().to_vec());
+        ack
+    }
+
+    #[tokio::test]
+    async fn operations_to_one_device_run_one_at_a_time() {
+        let socket = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let device = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let addr = device.local_addr().unwrap();
+        let acks = new_ack_map();
+        let (dispatch_tx, dispatch_rx) = mpsc::channel(8);
+        let cancel = CancellationToken::new();
+        tokio::spawn(run(
+            socket,
+            DeviceRegistry::new(),
+            dispatch_rx,
+            EventSender::new(),
+            acks.clone(),
+            cancel.clone(),
+        ));
+
+        let ops = vec![read_op(1), read_op(2)];
+        dispatch_tx
+            .send(DispatchRequest { addr, ops })
+            .await
+            .unwrap();
+
+        let first = recv_request(&device, Duration::from_secs(1)).await.unwrap();
+        // RFC 7252 NSTART=1: no second request while the first is open.
+        assert!(recv_request(&device, Duration::from_millis(300))
+            .await
+            .is_none());
+        acks.complete_ack(addr, content_ack(&first)).await;
+        let second = recv_request(&device, Duration::from_secs(1)).await;
+        assert!(second.is_some(), "second request follows the first ACK");
+        cancel.cancel();
+    }
+
+    #[tokio::test]
+    async fn client_service_limits_concurrent_exchanges() {
+        let (_svc, acks, peer) = exchange_service().await;
+        let socket = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let mut service = coap_client_service(socket, acks);
+        let addr = peer.local_addr().unwrap();
+
+        let mut in_flight = Vec::new();
+        for _ in 0..MAX_CONCURRENT_EXCHANGES {
+            let svc = service.ready().await.unwrap();
+            in_flight.push(svc.call(exchange(put_packet(b"x"), addr)));
+        }
+
+        let next = tokio::time::timeout(Duration::from_millis(10), service.ready()).await;
+        assert!(next.is_err(), "limit must hold back the next exchange");
+        drop(in_flight);
+        assert!(service.ready().await.is_ok());
     }
 }
