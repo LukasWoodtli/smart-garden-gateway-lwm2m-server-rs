@@ -489,6 +489,9 @@ async fn handle_packet(packet: Packet, addr: SocketAddr, ctx: &ServerCtx) -> Res
             MessageClass::Empty if packet.header.get_type() == MessageType::Confirmable => {
                 return Ok(Some(reset_message(&packet, addr, ctx).await).into());
             }
+            MessageClass::Response(_) => {
+                return handle_separate_response(packet, addr, ctx).await;
+            }
             MessageClass::Request(other) => {
                 warn!(%addr, ?other, "Unsupported CoAP request method");
                 let response = encrypted_response(addr, &packet, Status::MethodNotAllowed, None)?;
@@ -520,6 +523,41 @@ async fn handle_packet(packet: Packet, addr: SocketAddr, ctx: &ServerCtx) -> Res
         }
     }
     Ok(Reply::default())
+}
+
+/// A response the device sends in its own message after an empty ACK (RFC
+/// 7252 §5.2.2). A CON is acknowledged, or rejected with RST if no exchange
+/// waits for it.
+async fn handle_separate_response(
+    packet: Packet,
+    addr: SocketAddr,
+    ctx: &ServerCtx,
+) -> Result<Reply> {
+    let confirmable = packet.header.get_type() == MessageType::Confirmable;
+    let mid = packet.header.message_id;
+    let delivered = ctx.client_acks.complete_response(addr, packet).await;
+    if !confirmable {
+        return Ok(Reply::default());
+    }
+    if !delivered {
+        warn!(%addr, mid, "Separate response without waiting exchange");
+        let mut message = Packet::new();
+        message.header.message_id = mid;
+        return Ok(Some(reset_message(&message, addr, ctx).await).into());
+    }
+    let mut ack = Packet::new();
+    ack.header.set_type(MessageType::Acknowledgement);
+    ack.header.code = MessageClass::Empty;
+    ack.header.message_id = mid;
+    let bytes = ack
+        .to_bytes()
+        .map_err(|e| crate::error::Error::Coap(format!("{e:?}")))?;
+    Ok(Some(OutboundMessage {
+        addr,
+        bytes,
+        encrypted: true,
+    })
+    .into())
 }
 
 async fn handle_post(packet: Packet, addr: SocketAddr, ctx: &ServerCtx) -> Result<Reply> {
@@ -2418,5 +2456,77 @@ mod tests {
             exchange.try_recv(),
             Err(oneshot::error::TryRecvError::Empty)
         ));
+    }
+
+    fn separate_response(kind: MessageType) -> Packet {
+        let mut pkt = Packet::new();
+        pkt.header.set_type(kind);
+        pkt.header.code = MessageClass::Response(Status::Content);
+        pkt.header.message_id = 0x0077;
+        pkt.set_token(EXCHANGE_TOKEN.to_vec());
+        pkt
+    }
+
+    #[tokio::test]
+    async fn empty_ack_reaches_exchange() {
+        let (ctx, _tmp, _rx) = test_ctx().await;
+        let mut exchange = awaiting_exchange(&ctx).await;
+        let mut service = MessageHandler::new(ctx);
+
+        // RFC 7252 §5.2.2: an empty ACK announces a separate response.
+        let mut empty_ack = Packet::new();
+        empty_ack.header.set_type(MessageType::Acknowledgement);
+        empty_ack.header.code = MessageClass::Empty;
+        empty_ack.header.message_id = EXCHANGE_MID;
+        deliver(&mut service, peer(), empty_ack).await;
+
+        assert_eq!(
+            exchange.try_recv().unwrap().header.code,
+            MessageClass::Empty
+        );
+    }
+
+    #[tokio::test]
+    async fn separate_response_is_delivered_and_acknowledged() {
+        let (ctx, _tmp, _rx) = test_ctx().await;
+        let token = token_array(&EXCHANGE_TOKEN);
+        let mut exchange = ctx.client_acks.expect_response(peer(), token).await;
+        let mut service = MessageHandler::new(ctx);
+
+        let reply = service
+            .call(InboundMessage {
+                addr: peer(),
+                packet: separate_response(MessageType::Confirmable),
+            })
+            .await
+            .unwrap();
+
+        let response = exchange.try_recv().expect("response reaches the exchange");
+        assert_eq!(
+            response.header.code,
+            MessageClass::Response(Status::Content)
+        );
+        let ack = Packet::from_bytes(&reply.response.unwrap().bytes).unwrap();
+        assert_eq!(ack.header.get_type(), MessageType::Acknowledgement);
+        assert_eq!(ack.header.code, MessageClass::Empty);
+        assert_eq!(ack.header.message_id, 0x0077);
+    }
+
+    #[tokio::test]
+    async fn unexpected_separate_response_is_reset() {
+        let (ctx, _tmp, _rx) = test_ctx().await;
+        let mut service = MessageHandler::new(ctx);
+
+        let reply = service
+            .call(InboundMessage {
+                addr: peer(),
+                packet: separate_response(MessageType::Confirmable),
+            })
+            .await
+            .unwrap();
+
+        let rst = Packet::from_bytes(&reply.response.unwrap().bytes).unwrap();
+        assert_eq!(rst.header.get_type(), MessageType::Reset);
+        assert_eq!(rst.header.message_id, 0x0077);
     }
 }

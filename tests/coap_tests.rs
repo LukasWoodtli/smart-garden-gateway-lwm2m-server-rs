@@ -566,3 +566,64 @@ async fn coap_block_write_completes_through_server_stack() {
 
     gw.stop().await;
 }
+
+/// RFC 7252 §5.2.2 through the full server: the device answers a downlink
+/// read with an empty ACK and sends the response later as its own CON, which
+/// the server acknowledges.
+#[tokio::test]
+async fn coap_separate_response_completes_read() {
+    use lwm2mserver_rs::{
+        lwm2m::server::DispatchRequest,
+        model::{LwM2mCommand, PendingOperation, ResourcePath},
+    };
+
+    let gw = common::TestGateway::start().await;
+    let device = UdpSocket::bind("[::1]:0").await.unwrap();
+    let (response_tx, response_rx) = tokio::sync::oneshot::channel();
+    let read = LwM2mCommand::Read {
+        path: ResourcePath {
+            object_id: 3,
+            instance_id: 0,
+            resource_id: 0,
+        },
+    };
+    gw.dispatch_tx
+        .send(DispatchRequest {
+            addr: device.local_addr().unwrap(),
+            ops: vec![PendingOperation::new(1, read, response_tx)],
+        })
+        .await
+        .unwrap();
+
+    let request = Packet::from_bytes(&recv_packet(&device).await).unwrap();
+    let mut empty_ack = Packet::new();
+    empty_ack.header.set_type(MessageType::Acknowledgement);
+    empty_ack.header.code = MessageClass::Empty;
+    empty_ack.header.message_id = request.header.message_id;
+    device
+        .send_to(&empty_ack.to_bytes().unwrap(), gw.coap_addr)
+        .await
+        .unwrap();
+
+    let mut response = Packet::new();
+    response.header.set_type(MessageType::Confirmable);
+    response.header.code = MessageClass::Response(Status::Content);
+    response.header.message_id = 0x4242;
+    response.set_token(request.get_token().to_vec());
+    response.payload = b"GARDENA".to_vec();
+    device
+        .send_to(&response.to_bytes().unwrap(), gw.coap_addr)
+        .await
+        .unwrap();
+
+    let ack = Packet::from_bytes(&recv_packet(&device).await).unwrap();
+    assert_eq!(ack.header.get_type(), MessageType::Acknowledgement);
+    assert_eq!(ack.header.message_id, 0x4242);
+    let result = tokio::time::timeout(Duration::from_secs(2), response_rx)
+        .await
+        .expect("read must complete")
+        .unwrap();
+    assert!(result.is_ok(), "read failed: {result:?}");
+
+    gw.stop().await;
+}

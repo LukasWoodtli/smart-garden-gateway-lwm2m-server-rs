@@ -53,6 +53,11 @@ use super::{server::DispatchRequest, set_tclass, token_array, AckMap, TC_ENCRYPT
 const ACK_TIMEOUT_MS: u64 = 2_000;
 const MAX_RETRANSMIT: u8 = 3;
 
+/// How long to wait for a separate response after an empty ACK. Matches the
+/// Python server's Wakaama build (LWM2M_COAP_SEPARATE_TIMEOUT=22): the P14
+/// mowers need up to 22 s to wake their main node.
+const SEPARATE_RESPONSE_TIMEOUT: Duration = Duration::from_secs(22);
+
 /// Initial block size for Block1: 512 bytes (SZX=5).
 /// The device may negotiate down to a smaller SZX in its Continue responses.
 const BLOCK_SZX: u8 = 5;
@@ -156,43 +161,82 @@ impl Service<Exchange> for ExchangeService {
         ex.packet.header.message_id = self.next_mid();
 
         Box::pin(async move {
-            let (addr, mid) = (ex.addr, ex.packet.header.message_id);
-            let token = token_array(ex.packet.get_token());
             let bytes = ex
                 .packet
                 .to_bytes()
                 .map_err(|e| ClientError::Encode(format!("{e:?}")))?;
-            let coap_msg = if tracing::enabled!(tracing::Level::DEBUG) {
-                super::coap_summary(&ex.packet)
-            } else {
-                String::new()
-            };
-
-            let mut timeout_ms = ACK_TIMEOUT_MS;
-            for attempt in 1..=MAX_RETRANSMIT {
-                let rx = acks.expect_ack(addr, mid, token).await;
-
-                set_tclass(&socket, TC_ENCRYPTED);
-                if let Err(e) = socket.send_to(&bytes, ex.addr).await {
-                    acks.forget_ack(addr, mid).await;
-                    return Err(ClientError::Send(e.to_string()));
-                }
-                debug!(addr = %ex.addr, attempt, coap = %coap_msg, "CoAP tx");
-
-                match tokio::time::timeout(Duration::from_millis(timeout_ms), rx).await {
-                    Ok(Ok(ack)) => return Ok(ack),
-                    // Sender was dropped by the RST handler.
-                    Ok(Err(_)) => return Err(ClientError::Reset),
-                    Err(_) => {
-                        // Timeout — remove the stale sender, then retransmit
-                        // with exponential backoff.
-                        acks.forget_ack(addr, mid).await;
-                        timeout_ms *= 2;
-                    }
-                }
-            }
-            Err(ClientError::Timeout)
+            // Registered before the first send: a separate response can
+            // overtake its empty ACK.
+            let token = token_array(ex.packet.get_token());
+            let mut response_rx = acks.expect_response(ex.addr, token).await;
+            let result = transmit(&socket, &acks, &ex, &bytes, &mut response_rx).await;
+            acks.forget_response(ex.addr, token).await;
+            result
         })
+    }
+}
+
+/// Sends `bytes` with RFC 7252 retransmission until the device answers with
+/// an ACK (piggybacked response), an empty ACK followed by a separate
+/// response, or a RST.
+async fn transmit(
+    socket: &UdpSocket,
+    acks: &AckMap,
+    ex: &Exchange,
+    bytes: &[u8],
+    response_rx: &mut oneshot::Receiver<Packet>,
+) -> std::result::Result<Packet, ClientError> {
+    let (addr, mid) = (ex.addr, ex.packet.header.message_id);
+    let token = token_array(ex.packet.get_token());
+    let coap_msg = if tracing::enabled!(tracing::Level::DEBUG) {
+        super::coap_summary(&ex.packet)
+    } else {
+        String::new()
+    };
+
+    let mut timeout_ms = ACK_TIMEOUT_MS;
+    for attempt in 1..=MAX_RETRANSMIT {
+        let ack_rx = acks.expect_ack(addr, mid, token).await;
+
+        set_tclass(socket, TC_ENCRYPTED);
+        if let Err(e) = socket.send_to(bytes, addr).await {
+            acks.forget_ack(addr, mid).await;
+            return Err(ClientError::Send(e.to_string()));
+        }
+        debug!(%addr, attempt, coap = %coap_msg, "CoAP tx");
+
+        tokio::select! {
+            ack = tokio::time::timeout(Duration::from_millis(timeout_ms), ack_rx) => match ack {
+                Ok(Ok(ack)) if ack.header.code == MessageClass::Empty => {
+                    debug!(%addr, op_id = ex.op_id, "Empty ACK, waiting for separate response");
+                    return await_separate_response(response_rx).await;
+                }
+                Ok(Ok(ack)) => return Ok(ack),
+                // Sender was dropped by the RST handler.
+                Ok(Err(_)) => return Err(ClientError::Reset),
+                Err(_) => {
+                    // Timeout — remove the stale sender, then retransmit
+                    // with exponential backoff.
+                    acks.forget_ack(addr, mid).await;
+                    timeout_ms *= 2;
+                }
+            },
+            // The separate response overtook (or replaced) the empty ACK.
+            response = &mut *response_rx => {
+                acks.forget_ack(addr, mid).await;
+                return response.map_err(|_| ClientError::Timeout);
+            }
+        }
+    }
+    Err(ClientError::Timeout)
+}
+
+async fn await_separate_response(
+    response_rx: &mut oneshot::Receiver<Packet>,
+) -> std::result::Result<Packet, ClientError> {
+    match tokio::time::timeout(SEPARATE_RESPONSE_TIMEOUT, response_rx).await {
+        Ok(Ok(response)) => Ok(response),
+        _ => Err(ClientError::Timeout),
     }
 }
 
@@ -559,6 +603,69 @@ mod tests {
         // After a restart, reused MIDs would be dropped as duplicates (or
         // answered from the device's dedup cache).
         assert!(first_mids.windows(2).any(|w| w[0] != w[1]));
+    }
+
+    /// Device answering with an empty ACK, then (optionally) a separate
+    /// 2.05 response, as the P14 mowers do.
+    fn respond_separately(acks: AckMap, peer: SocketAddr, send_response: bool) {
+        tokio::spawn(async move {
+            let mid = loop {
+                if let Some(&mid) = acks.waiting_mids(peer).await.first() {
+                    break mid;
+                }
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            };
+            let mut empty_ack = Packet::new();
+            empty_ack.header.set_type(MessageType::Acknowledgement);
+            empty_ack.header.code = MessageClass::Empty;
+            empty_ack.header.message_id = mid;
+            acks.complete_ack(peer, empty_ack).await;
+            if send_response {
+                let mut response = Packet::new();
+                response.header.set_type(MessageType::Confirmable);
+                response.header.code = MessageClass::Response(Status::Content);
+                response.set_token(TOKEN.to_vec());
+                acks.complete_response(peer, response).await;
+            }
+        });
+    }
+
+    #[tokio::test]
+    async fn exchange_returns_separate_response_after_empty_ack() {
+        let (mut svc, acks, peer) = exchange_service().await;
+        let addr = peer.local_addr().unwrap();
+        respond_separately(acks.clone(), addr, true);
+
+        let response = svc
+            .ready()
+            .await
+            .unwrap()
+            .call(exchange(put_packet(b"x"), addr))
+            .await
+            .unwrap();
+
+        assert_eq!(
+            response.header.code,
+            MessageClass::Response(Status::Content)
+        );
+        assert!(acks.is_empty().await);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn exchange_times_out_without_separate_response() {
+        let (mut svc, acks, peer) = exchange_service().await;
+        let addr = peer.local_addr().unwrap();
+        respond_separately(acks.clone(), addr, false);
+
+        let result = svc
+            .ready()
+            .await
+            .unwrap()
+            .call(exchange(put_packet(b"x"), addr))
+            .await;
+
+        assert!(matches!(result, Err(ClientError::Timeout)));
+        assert!(acks.is_empty().await, "waiters must be removed");
     }
 
     #[tokio::test]
