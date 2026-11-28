@@ -458,12 +458,12 @@ fn execute_args(payload: &serde_json::Value) -> Option<Vec<u8>> {
     arr[0].as_str().map(|s| s.as_bytes().to_vec())
 }
 
-/// Send a single (non-block-wise) Write to the firmware_update/0/package resource.
-/// Used for both the flush byte (`[0x00]`) and small payloads.
 fn is_success(value: &ResourceValue) -> bool {
     matches!(value.coap_status(), Some((2, _)))
 }
 
+/// Send a single (non-block-wise) Write to the firmware_update/0/package resource.
+/// Used for both the flush byte (`[0x00]`) and small payloads.
 async fn send_fota_single(
     addr: std::net::SocketAddr,
     dev_id: crate::model::DeviceId,
