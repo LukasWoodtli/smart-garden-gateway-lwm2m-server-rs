@@ -563,7 +563,8 @@ src/
 │                     CancellationToken; any task failure brings down the process
 │                     (suitable for systemd restart).
 │
-├── config.rs         Config::from_args() — clap-based CLI argument parsing.
+├── config.rs         Config::from_args() and Config::parse_from() — clap-based
+│                     CLI argument parsing.
 │
 ├── model.rs          Shared domain types:
 │                       Device            — registered device state (address,

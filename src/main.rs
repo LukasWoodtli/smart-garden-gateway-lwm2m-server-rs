@@ -16,6 +16,7 @@ use std::sync::Arc;
 
 use lwm2mserver_rs::{
     config::Config,
+    error::Error,
     housekeeping,
     ipc::{command, event},
     logging::{PrefixedFields, SyslogLayer},
@@ -55,7 +56,11 @@ async fn main() -> anyhow::Result<()> {
         .with(fmt)
         .init();
 
-    let cfg = Config::from_args().map_err(|e| anyhow::anyhow!("{e}"))?;
+    let cfg = match Config::from_args() {
+        Ok(cfg) => cfg,
+        Err(Error::Cli(e)) => e.exit(),
+        Err(e) => return Err(anyhow::anyhow!("{e}")),
+    };
     if cfg.no_encryption {
         warn!("Encryption disabled: sending all traffic unencrypted");
         lwm2m::disable_tclass();
