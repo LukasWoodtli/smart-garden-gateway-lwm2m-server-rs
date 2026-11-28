@@ -68,9 +68,10 @@ const MAX_CONCURRENT_EXCHANGES: usize = 32;
 /// mowers need up to 22 s to wake their main node.
 const SEPARATE_RESPONSE_TIMEOUT: Duration = Duration::from_secs(22);
 
-/// Initial block size for Block1: 512 bytes (SZX=5).
-/// The device may negotiate down to a smaller SZX in its Continue responses.
-const BLOCK_SZX: u8 = 5;
+/// Initial block size for Block1: 1024 bytes (SZX=6), Wakaama's default as
+/// used by the Python server. The device may negotiate down to a smaller SZX
+/// in its Continue responses.
+const BLOCK_SZX: u8 = 6;
 
 /// Restarts of a block-wise write after the device answered 4.13 (smaller
 /// blocks needed) or 4.08 (transfer state lost).
@@ -84,7 +85,7 @@ const MAX_BLOCK2_BODY: usize = 64 * 1024;
 const BLOCK_RESUME_ATTEMPTS: u32 = 2;
 
 /// Minimum payload length that triggers block-wise transfer.
-pub const BLOCK_THRESHOLD: usize = 1 << (BLOCK_SZX + 4); // 512
+pub const BLOCK_THRESHOLD: usize = 1 << (BLOCK_SZX + 4); // 1024
 
 /// Errors produced by the CoAP client service stack.
 #[derive(Debug, Clone, thiserror::Error)]
@@ -1121,7 +1122,7 @@ mod tests {
         let calls = Arc::clone(&mock.calls);
         let mut svc = BlockWriteLayer.layer(mock);
 
-        let payload: Vec<u8> = (0..1200u32).map(|i| i as u8).collect();
+        let payload: Vec<u8> = (0..2400u32).map(|i| i as u8).collect();
         let ack = svc
             .ready()
             .await
@@ -1132,7 +1133,7 @@ mod tests {
 
         assert_eq!(ack.header.code, MessageClass::Response(Status::Changed));
         let calls = calls.lock().unwrap();
-        assert_eq!(calls.len(), 3); // 512 + 512 + 176
+        assert_eq!(calls.len(), 3); // 1024 + 1024 + 352
 
         let reassembled: Vec<u8> = calls.iter().flat_map(|p| p.payload.clone()).collect();
         assert_eq!(reassembled, payload);
@@ -1150,7 +1151,7 @@ mod tests {
         let mut svc = BlockWriteLayer.layer(MockDevice::new(Status::Changed));
 
         let (tx, mut rx) = oneshot::channel();
-        let mut ex = exchange(put_packet(&vec![1u8; 700]), any_peer());
+        let mut ex = exchange(put_packet(&vec![1u8; 1400]), any_peer());
         ex.first_ack_tx = Some(tx);
 
         svc.ready().await.unwrap().call(ex).await.unwrap();
@@ -1165,13 +1166,29 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn block_write_uses_wakaama_block_size() {
+        let mock = MockDevice::new(Status::Changed);
+        let calls = Arc::clone(&mock.calls);
+        let mut svc = BlockWriteLayer.layer(mock);
+
+        svc.ready()
+            .await
+            .unwrap()
+            .call(exchange(put_packet(&vec![1u8; 3000]), any_peer()))
+            .await
+            .unwrap();
+
+        assert_eq!(payload_sizes(&calls), [1024, 1024, 952]);
+    }
+
+    #[tokio::test]
     async fn block_write_honors_szx_negotiation() {
         let mut mock = MockDevice::new(Status::Changed);
         mock.negotiate = Some(128);
         let calls = Arc::clone(&mock.calls);
         let mut svc = BlockWriteLayer.layer(mock);
 
-        let payload: Vec<u8> = (0..1024u32).map(|i| (i % 251) as u8).collect();
+        let payload: Vec<u8> = (0..2048u32).map(|i| (i % 251) as u8).collect();
         svc.ready()
             .await
             .unwrap()
@@ -1180,8 +1197,8 @@ mod tests {
             .unwrap();
 
         let calls = calls.lock().unwrap();
-        // First block at 512, remaining 512 bytes in 128-byte blocks.
-        assert_eq!(calls[0].payload.len(), 512);
+        // First block at 1024, remaining 1024 bytes in 128-byte blocks.
+        assert_eq!(calls[0].payload.len(), 1024);
         assert!(calls[1..].iter().all(|p| p.payload.len() <= 128));
 
         let reassembled: Vec<u8> = calls.iter().flat_map(|p| p.payload.clone()).collect();
@@ -1199,7 +1216,7 @@ mod tests {
             .ready()
             .await
             .unwrap()
-            .call(exchange(put_packet(&vec![7u8; 1200]), any_peer()))
+            .call(exchange(put_packet(&vec![7u8; 2400]), any_peer()))
             .await
             .unwrap();
 
@@ -1371,7 +1388,7 @@ mod tests {
             .ready()
             .await
             .unwrap()
-            .call(exchange(put_packet(&vec![1u8; 700]), any_peer()))
+            .call(exchange(put_packet(&vec![1u8; 1400]), any_peer()))
             .await;
 
         assert!(matches!(result, Err(ClientError::UnexpectedContinue)));
@@ -1385,7 +1402,7 @@ mod tests {
             .ready()
             .await
             .unwrap()
-            .call(exchange(put_packet(&vec![1u8; 700]), any_peer()))
+            .call(exchange(put_packet(&vec![1u8; 1400]), any_peer()))
             .await
             .unwrap();
 
