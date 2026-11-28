@@ -321,6 +321,7 @@ pub async fn run(
 
 async fn serve(ctx: ServerCtx, cancel: CancellationToken) -> Result<()> {
     let socket = ctx.socket.clone();
+    let registry = ctx.registry.clone();
     let mut service = coap_service(ctx);
 
     let mut buf = vec![0u8; MAX_PACKET];
@@ -333,7 +334,7 @@ async fn serve(ctx: ServerCtx, cancel: CancellationToken) -> Result<()> {
                 info!("CoAP server shutting down");
                 return Ok(());
             }
-            accepted = accept_packet(&mut service, &socket, &mut buf) => {
+            accepted = accept_packet(&mut service, &socket, &registry, &mut buf) => {
                 if let Some(handling) = accepted {
                     tasks.spawn(handling);
                 }
@@ -346,10 +347,12 @@ async fn serve(ctx: ServerCtx, cancel: CancellationToken) -> Result<()> {
 }
 
 /// Waits for a free handler slot, then receives the next datagram and starts
-/// handling it. Datagrams that are not valid CoAP are dropped.
+/// handling it. Datagrams that are not valid CoAP are dropped; a malformed
+/// CON is rejected with RST.
 async fn accept_packet(
     service: &mut CoapService,
     socket: &UdpSocket,
+    registry: &DeviceRegistry,
     buf: &mut [u8],
 ) -> Option<CoapFuture> {
     let service = match service.ready().await {
@@ -366,6 +369,7 @@ async fn accept_packet(
                 Ok(packet) => Some(service.call(InboundMessage { addr, packet })),
                 Err(e) => {
                     warn!(%addr, "Dropping invalid CoAP datagram: {e:?}");
+                    reject_malformed_con(socket, registry, &buf[..len], addr).await;
                     None
                 }
             }
@@ -375,6 +379,45 @@ async fn accept_packet(
             None
         }
     }
+}
+
+/// RFC 7252 §4.2: a CON with a message format error is rejected with RST.
+/// Only the 4-byte header is needed to address it.
+async fn reject_malformed_con(
+    socket: &UdpSocket,
+    registry: &DeviceRegistry,
+    datagram: &[u8],
+    addr: SocketAddr,
+) {
+    let Some(mid) = malformed_con_mid(datagram) else {
+        return;
+    };
+    let reset = OutboundMessage {
+        addr,
+        bytes: reset_bytes(mid),
+        encrypted: registry.endpoint_by_addr(addr).await.is_some(),
+    };
+    if let Err(e) = send_response(socket, &reset).await {
+        warn!(%addr, "Error sending CoAP reset: {e}");
+    }
+}
+
+/// Message ID of a datagram with a CoAP version 1 CON header.
+fn malformed_con_mid(datagram: &[u8]) -> Option<u16> {
+    const VERSION_1_CON: u8 = 0b0100_0000;
+    match datagram {
+        [first, _, hi, lo, ..] if first & 0b1111_0000 == VERSION_1_CON => {
+            Some(u16::from_be_bytes([*hi, *lo]))
+        }
+        _ => None,
+    }
+}
+
+/// An empty RST message (RFC 7252 §3) for `mid`.
+fn reset_bytes(mid: u16) -> Vec<u8> {
+    const VERSION_1_RST: u8 = 0b0111_0000;
+    let [hi, lo] = mid.to_be_bytes();
+    vec![VERSION_1_RST, 0, hi, lo]
 }
 
 /// Sends the response of a handled packet, then starts its follow-up, so
@@ -444,7 +487,7 @@ async fn handle_packet(packet: Packet, addr: SocketAddr, ctx: &ServerCtx) -> Res
             }
             // CoAP ping (RFC 7252 §4.3): an empty CON is answered with RST.
             MessageClass::Empty if packet.header.get_type() == MessageType::Confirmable => {
-                return Ok(Some(reset_message(&packet, addr, ctx).await?).into());
+                return Ok(Some(reset_message(&packet, addr, ctx).await).into());
             }
             MessageClass::Request(other) => {
                 warn!(%addr, ?other, "Unsupported CoAP request method");
@@ -705,22 +748,12 @@ async fn send_encrypted_packet(socket: &UdpSocket, bytes: &[u8], addr: SocketAdd
 
 /// Build an RST for `message`. A registered device is past bootstrap, so its
 /// RST is encrypted.
-async fn reset_message(
-    message: &Packet,
-    addr: SocketAddr,
-    ctx: &ServerCtx,
-) -> Result<OutboundMessage> {
-    let mut reset = Packet::new();
-    reset.header.set_type(MessageType::Reset);
-    reset.header.code = MessageClass::Empty;
-    reset.header.message_id = message.header.message_id;
-    Ok(OutboundMessage {
+async fn reset_message(message: &Packet, addr: SocketAddr, ctx: &ServerCtx) -> OutboundMessage {
+    OutboundMessage {
         addr,
-        bytes: reset
-            .to_bytes()
-            .map_err(|e| crate::error::Error::Coap(format!("{e:?}")))?,
+        bytes: reset_bytes(message.header.message_id),
         encrypted: ctx.registry.endpoint_by_addr(addr).await.is_some(),
-    })
+    }
 }
 
 /// Build a response to `request` that is sent with MAC-layer encryption.
@@ -1688,6 +1721,30 @@ mod tests {
             .unwrap();
         let pkt = Packet::from_bytes(&buf[..len]).unwrap();
         assert_eq!(pkt.header.code, MessageClass::Response(Status::Created));
+        cancel.cancel();
+    }
+
+    #[tokio::test]
+    async fn serve_rejects_malformed_con_with_reset() {
+        let (ctx, _tmp, _rx) = test_ctx().await;
+        let server_addr = ctx.socket.local_addr().unwrap();
+        let device = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let cancel = CancellationToken::new();
+        tokio::spawn(serve(ctx, cancel.clone()));
+
+        // CON header (MID 0x0050) with the reserved token length 9: a
+        // message format error (RFC 7252 §3).
+        let malformed = [0x49, 0x02, 0x00, 0x50, 1, 2, 3, 4, 5, 6, 7, 8, 9];
+        device.send_to(&malformed, server_addr).await.unwrap();
+
+        let mut buf = [0u8; MAX_PACKET];
+        let (len, _) = tokio::time::timeout(Duration::from_secs(5), device.recv_from(&mut buf))
+            .await
+            .expect("malformed CON must be rejected")
+            .unwrap();
+        let rst = Packet::from_bytes(&buf[..len]).unwrap();
+        assert_eq!(rst.header.get_type(), MessageType::Reset);
+        assert_eq!(rst.header.message_id, 0x0050);
         cancel.cancel();
     }
 
