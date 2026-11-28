@@ -8,9 +8,17 @@
 //! receive loop completes it when the device's ACK, RST or separate response
 //! arrives.
 
-use std::{collections::HashMap, net::SocketAddr, sync::Arc};
+use std::{
+    collections::HashMap,
+    net::SocketAddr,
+    sync::{
+        atomic::{AtomicU16, Ordering},
+        Arc,
+    },
+};
 
 use coap_lite::{MessageClass, Packet};
+use rand_core::{OsRng, RngCore};
 use tokio::sync::{oneshot, Mutex};
 
 use super::token_array;
@@ -20,10 +28,26 @@ use super::token_array;
 /// current one; the address keeps another peer from completing an exchange.
 /// Separate responses (RFC 7252 §5.2.2) carry a new Message ID and are
 /// matched by (device address, token) instead.
-#[derive(Clone, Default)]
+///
+/// It also hands out the Message IDs of all messages we originate (requests
+/// and NON responses), so client and server never use one MID twice.
+#[derive(Clone)]
 pub struct AckMap {
     acks: Arc<Mutex<HashMap<(SocketAddr, u16), PendingAck>>>,
     responses: Arc<Mutex<ResponseWaiters>>,
+    mids: Arc<AtomicU16>,
+}
+
+impl Default for AckMap {
+    fn default() -> Self {
+        Self {
+            acks: Arc::default(),
+            responses: Arc::default(),
+            // Random start (as in Wakaama), so MIDs from before a restart are
+            // not reused within the device's dedup window.
+            mids: Arc::new(AtomicU16::new(OsRng.next_u32() as u16)),
+        }
+    }
 }
 
 /// Exchanges waiting for a separate response, by (device address, token).
@@ -37,6 +61,16 @@ struct PendingAck {
 }
 
 impl AckMap {
+    /// The next Message ID for a message we originate, skipping 0.
+    pub fn next_mid(&self) -> u16 {
+        loop {
+            let mid = self.mids.fetch_add(1, Ordering::Relaxed);
+            if mid != 0 {
+                return mid;
+            }
+        }
+    }
+
     /// Registers an exchange; the receiver gets the device's ACK. It reports
     /// an error if the device rejects the message with RST.
     pub async fn expect_ack(
@@ -118,5 +152,22 @@ impl AckMap {
             .filter(|(peer, _)| *peer == addr)
             .map(|(_, mid)| *mid)
             .collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn message_ids_start_at_random_value_and_are_shared_by_clones() {
+        let first: Vec<u16> = (0..4).map(|_| AckMap::default().next_mid()).collect();
+        // After a restart, reused MIDs would be dropped as duplicates.
+        assert!(first.windows(2).any(|w| w[0] != w[1]));
+
+        let acks = AckMap::default();
+        let clone = acks.clone();
+        let a = acks.next_mid();
+        assert_ne!(clone.next_mid(), a, "client and server share one counter");
     }
 }

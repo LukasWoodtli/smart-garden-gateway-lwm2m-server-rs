@@ -22,10 +22,7 @@ use std::{
     future::Future,
     net::SocketAddr,
     pin::Pin,
-    sync::{
-        atomic::{AtomicU16, Ordering},
-        Arc,
-    },
+    sync::Arc,
     task::{Context, Poll},
     time::Duration,
 };
@@ -154,28 +151,11 @@ pub fn coap_client_service(socket: Arc<UdpSocket>, acks: AckMap) -> CoapClientSe
 pub struct ExchangeService {
     socket: Arc<UdpSocket>,
     acks: AckMap,
-    mid_counter: Arc<AtomicU16>,
 }
 
 impl ExchangeService {
     pub fn new(socket: Arc<UdpSocket>, acks: AckMap) -> Self {
-        Self {
-            socket,
-            acks,
-            // Random start (as in Wakaama), so MIDs from before a restart are
-            // not reused within the device's dedup window.
-            mid_counter: Arc::new(AtomicU16::new(OsRng.next_u32() as u16)),
-        }
-    }
-
-    /// Allocate the next Message ID, skipping 0.
-    fn next_mid(&self) -> u16 {
-        loop {
-            let mid = self.mid_counter.fetch_add(1, Ordering::Relaxed);
-            if mid != 0 {
-                return mid;
-            }
-        }
+        Self { socket, acks }
     }
 }
 
@@ -191,7 +171,7 @@ impl Service<Exchange> for ExchangeService {
     fn call(&mut self, mut ex: Exchange) -> Self::Future {
         let socket = Arc::clone(&self.socket);
         let acks = self.acks.clone();
-        ex.packet.header.message_id = self.next_mid();
+        ex.packet.header.message_id = self.acks.next_mid();
 
         Box::pin(async move {
             let bytes = ex
@@ -890,18 +870,6 @@ mod tests {
         // Op ids restart at 1; a late ACK from before a restart must not
         // match a new operation with the same id.
         assert_ne!(first[4..], second[4..]);
-    }
-
-    #[tokio::test]
-    async fn exchange_services_start_at_random_message_ids() {
-        let mut first_mids = Vec::new();
-        for _ in 0..4 {
-            let (svc, _acks, _peer) = exchange_service().await;
-            first_mids.push(svc.next_mid());
-        }
-        // After a restart, reused MIDs would be dropped as duplicates (or
-        // answered from the device's dedup cache).
-        assert!(first_mids.windows(2).any(|w| w[0] != w[1]));
     }
 
     /// Device answering with an empty ACK, then (optionally) a separate
