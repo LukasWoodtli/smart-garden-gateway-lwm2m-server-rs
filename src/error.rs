@@ -15,6 +15,9 @@ pub enum Error {
     #[error("JSON: {0}")]
     Json(#[from] serde_json::Error),
 
+    #[error("command line: {0}")]
+    Cli(#[from] clap::Error),
+
     #[error("config: {0}")]
     Config(String),
 
