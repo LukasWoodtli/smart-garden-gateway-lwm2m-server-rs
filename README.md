@@ -559,7 +559,10 @@ build-std = ["std", "panic_abort"]
 <!-- markdownlint-disable line-length -->
 ```text
 src/
-├── main.rs           Entry point. Spawns long-running tasks under a shared
+├── main.rs           Binary entry point. Calls logging::init(),
+│                     Config::from_args(), and app::run().
+│
+├── app.rs            app::run(). Spawns long-running tasks under a shared
 │                     CancellationToken; any task failure brings down the process
 │                     (suitable for systemd restart).
 │
