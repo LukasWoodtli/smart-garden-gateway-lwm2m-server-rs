@@ -772,7 +772,6 @@ async fn handle_bootstrap(
                     es.send_connection_status(&ep, true);
                     es.send_includable(id, &ep, true, true);
                     br.remove_includable_id(&ep).await;
-                    br.mark_included(&ep).await;
                     let included = br.included_list().await;
                     let ps2 = Arc::clone(&ps);
                     tokio::spawn(async move {
@@ -1274,10 +1273,14 @@ async fn bootstrap_write_phase(
     }
 
     // Step 5 — POST /bs (bootstrap finish signal; device switches to encrypted traffic)
-    {
-        let (token, mid) = registry.alloc_token_mid().await;
-        let pkt = build_post_bs(mid, &token[..4])?;
-        send_con_write_step(&socket, &pkt, addr, token, &registry).await?;
+    // The device registers right after it ACKs, so it must count as included by then.
+    // If the finish fails, the device is not included (its server object was deleted in step 1).
+    registry.mark_included(&endpoint).await;
+    let (token, mid) = registry.alloc_token_mid().await;
+    let pkt = build_post_bs(mid, &token[..4])?;
+    if let Err(e) = send_con_write_step(&socket, &pkt, addr, token, &registry).await {
+        registry.unmark_included(&endpoint).await;
+        return Err(e);
     }
 
     Ok(())
@@ -1849,6 +1852,90 @@ mod tests {
             reply.take_follow_up().is_some(),
             "write phase follows reply"
         );
+    }
+
+    fn device_security_object_payload() -> Vec<u8> {
+        use crate::lwm2m::bootstrap::tests::{from_hex, DK_CERT_DER_HEX};
+        use ciborium::value::Value as Cbor;
+        let record = Cbor::Map(vec![
+            (Cbor::Integer(0.into()), Cbor::Text("3".into())),
+            (
+                Cbor::Integer(8.into()),
+                Cbor::Bytes(from_hex(DK_CERT_DER_HEX)),
+            ),
+        ]);
+        let mut payload = Vec::new();
+        ciborium::into_writer(&Cbor::Array(vec![record]), &mut payload).unwrap();
+        payload
+    }
+
+    /// Run the write phase against a fake device that ACKs every step, or answers
+    /// the bootstrap finish with RST when `ack_finish` is false.
+    /// Returns the write phase result and whether the device was included when
+    /// it received the bootstrap finish.
+    async fn run_write_phase(
+        registry: &BootstrapRegistry,
+        endpoint: &str,
+        ack_finish: bool,
+    ) -> (Result<()>, bool) {
+        let device = UdpSocket::bind("[::1]:0").await.unwrap();
+        let server_socket = Arc::new(UdpSocket::bind("[::1]:0").await.unwrap());
+        let device_addr = device.local_addr().unwrap();
+        let (token, _) = registry.begin(endpoint.into(), device_addr).await.unwrap();
+        registry
+            .complete(&token, device_security_object_payload())
+            .await;
+
+        let device_registry = registry.clone();
+        let device_endpoint = endpoint.to_owned();
+        let device_task = tokio::spawn(async move {
+            let mut buf = [0u8; 2048];
+            loop {
+                let (len, _) = device.recv_from(&mut buf).await.unwrap();
+                let packet = Packet::from_bytes(&buf[..len]).unwrap();
+                let finish = packet
+                    .get_option(CoapOption::UriPath)
+                    .map(|p| p.front().cloned())
+                    == Some(Some(b"bs".to_vec()));
+                let success = !finish || ack_finish;
+                let included = device_registry.is_included(&device_endpoint).await;
+                device_registry
+                    .complete_write_ack(&token_array(packet.get_token()), success)
+                    .await;
+                if finish {
+                    return included;
+                }
+            }
+        });
+
+        let result = bootstrap_write_phase(
+            endpoint.into(),
+            device_addr,
+            server_socket,
+            registry.clone(),
+            "coap://[::1]".into(),
+        )
+        .await;
+        (result, device_task.await.unwrap())
+    }
+
+    /// The device registers as soon as it ACKs the bootstrap finish. The server
+    /// must know the device is included by then, or it factory-resets it.
+    #[tokio::test]
+    async fn device_is_included_when_it_acks_bootstrap_finish() {
+        let registry = BootstrapRegistry::new(vec![0u8; 16], Some("coap://[::1]".into()));
+        let (result, included_at_finish) = run_write_phase(&registry, "test-device", true).await;
+        result.unwrap();
+        assert!(included_at_finish);
+        assert!(registry.is_included("test-device").await);
+    }
+
+    #[tokio::test]
+    async fn device_is_not_included_when_it_rejects_bootstrap_finish() {
+        let registry = BootstrapRegistry::new(vec![0u8; 16], Some("coap://[::1]".into()));
+        let (result, _) = run_write_phase(&registry, "test-device", false).await;
+        assert!(result.is_err());
+        assert!(!registry.is_included("test-device").await);
     }
 
     // Coalesce-layer tests exercise the production layer with service_fn mocks.
