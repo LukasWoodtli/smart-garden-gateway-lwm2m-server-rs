@@ -12,7 +12,7 @@ on:
 env:
   CARGO_TERM_COLOR: always
   COMPONENT_TESTS_REPO: LukasWoodtli/smart-garden-gateway-lwm2m-server-component-tests
-  COMPONENT_TESTS_REF: 9d0e060daa722ce8e3bbb919225953165e675759
+  COMPONENT_TESTS_REF: f6d0da522e50f5e6c112f6e7cf29a372594ab2d1
 
 concurrency:
   group: build-${{ github.workflow }}-${{ github.ref }}
