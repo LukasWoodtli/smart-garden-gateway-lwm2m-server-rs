@@ -260,7 +260,10 @@ mod tests {
     use super::*;
 
     fn testing_model() -> IpsoModel {
-        IpsoModel::load_dirs(&[concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/ipso")])
+        IpsoModel::load_dirs(&[concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/ipso-registry/definitions"
+        )])
     }
 
     fn versions() -> HashMap<u32, String> {

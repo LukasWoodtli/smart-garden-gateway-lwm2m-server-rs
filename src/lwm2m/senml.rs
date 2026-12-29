@@ -373,7 +373,10 @@ mod tests {
     const TS: u64 = 1;
 
     fn testing_model() -> IpsoModel {
-        IpsoModel::load_dirs(&[concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/ipso")])
+        IpsoModel::load_dirs(&[concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/ipso-registry/definitions"
+        )])
     }
 
     fn versions() -> HashMap<u32, String> {

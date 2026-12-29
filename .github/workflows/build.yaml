@@ -12,7 +12,7 @@ on:
 env:
   CARGO_TERM_COLOR: always
   COMPONENT_TESTS_REPO: LukasWoodtli/smart-garden-gateway-lwm2m-server-component-tests
-  COMPONENT_TESTS_REF: f6d0da522e50f5e6c112f6e7cf29a372594ab2d1
+  COMPONENT_TESTS_REF: 1ee8d1bb54f3c0e09c27b265c99595948b5b06d5
 
 concurrency:
   group: build-${{ github.workflow }}-${{ github.ref }}
@@ -33,6 +33,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+          submodules: true
 
       - name: Set up Rust
         uses: actions-rust-lang/setup-rust-toolchain@ecabd13d1c56bd1345c230e542e9144811ad706f # v2.0.0
@@ -67,6 +68,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+          submodules: true
           path: server
 
       - name: Check out component tests
