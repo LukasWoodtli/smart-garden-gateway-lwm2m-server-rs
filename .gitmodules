@@ -1,0 +1,7 @@
+# SPDX-FileCopyrightText: GARDENA GmbH
+#
+# SPDX-License-Identifier: GPL-3.0-or-later
+
+[submodule "ipso-registry"]
+	path = ipso-registry
+	url = https://github.com/husqvarnagroup/smart-garden-ipso-registry
