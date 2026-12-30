@@ -31,7 +31,8 @@ use coap_lite::{
     block_handler::BlockValue, CoapOption, MessageClass, MessageType, Packet,
     RequestType as Method, ResponseType as Status,
 };
-use rand_core::{OsRng, RngCore};
+use getrandom::SysRng;
+use rand_core::{Rng, UnwrapErr};
 use tokio::{
     net::UdpSocket,
     sync::{mpsc, oneshot},
@@ -736,7 +737,7 @@ async fn dispatch_op(
 fn op_token(op_id: u32) -> [u8; 8] {
     let mut token = [0u8; 8];
     token[..4].copy_from_slice(&op_id.to_le_bytes());
-    OsRng.fill_bytes(&mut token[4..]);
+    UnwrapErr(SysRng).fill_bytes(&mut token[4..]);
     token
 }
 

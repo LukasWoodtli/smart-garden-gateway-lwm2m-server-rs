@@ -169,14 +169,13 @@ fn parse_xml_str(xml: &str) -> Option<(u32, String, ObjectDef)> {
     loop {
         match reader.read_event() {
             Ok(Event::Start(e)) | Ok(Event::Empty(e)) => {
-                let tag = std::str::from_utf8(e.name().as_ref())
-                    .unwrap_or("")
-                    .to_owned();
+                let tag = e.name().as_ref().to_owned();
 
                 if tag == "Item" {
                     for attr in e.attributes().flatten() {
-                        if attr.key.as_ref() == b"ID" {
-                            if let Ok(s) = std::str::from_utf8(&attr.value) {
+                        if attr.key.as_ref() == "ID" {
+                            if let Ok(s) = attr.normalized_value(quick_xml::XmlVersion::Implicit1_0)
+                            {
                                 cur_res_id = s.parse().ok();
                             }
                         }
@@ -192,8 +191,8 @@ fn parse_xml_str(xml: &str) -> Option<(u32, String, ObjectDef)> {
             }
 
             Ok(Event::End(e)) => {
-                let name_bytes = e.name();
-                let tag = std::str::from_utf8(name_bytes.as_ref()).unwrap_or("");
+                let name = e.name();
+                let tag = name.as_ref();
                 if tag == "Item" {
                     if let (Some(id), Some(name)) = (cur_res_id, cur_res_name.take()) {
                         resources.insert(
@@ -215,7 +214,9 @@ fn parse_xml_str(xml: &str) -> Option<(u32, String, ObjectDef)> {
             }
 
             Ok(Event::Text(e)) => {
-                let Ok(text) = e.unescape() else { continue };
+                let Ok(text) = quick_xml::escape::unescape(&e) else {
+                    continue;
+                };
                 let text = text.as_ref();
 
                 match current_tag.as_str() {

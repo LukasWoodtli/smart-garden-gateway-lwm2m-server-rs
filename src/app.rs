@@ -95,7 +95,7 @@ pub async fn run(cfg: Config) -> anyhow::Result<()> {
         tokio::spawn(async move {
             let _ = tokio::signal::ctrl_c().await;
             info!("Shutdown signal received");
-            let _ = sd_notify::notify(false, &[NotifyState::Stopping]);
+            let _ = sd_notify::notify(&[NotifyState::Stopping]);
             cancel.cancel();
         });
     }
@@ -108,7 +108,7 @@ pub async fn run(cfg: Config) -> anyhow::Result<()> {
             let mut sigterm = signal(SignalKind::terminate()).expect("SIGTERM handler");
             if sigterm.recv().await.is_some() {
                 info!("Shutdown signal received");
-                let _ = sd_notify::notify(false, &[NotifyState::Stopping]);
+                let _ = sd_notify::notify(&[NotifyState::Stopping]);
                 cancel.cancel();
             }
         });
@@ -129,18 +129,17 @@ pub async fn run(cfg: Config) -> anyhow::Result<()> {
         });
     }
 
-    let _ = sd_notify::notify(false, &[NotifyState::Ready]);
+    let _ = sd_notify::notify(&[NotifyState::Ready]);
 
-    let mut watchdog_usec = 0;
-    if sd_notify::watchdog_enabled(false, &mut watchdog_usec) {
-        let interval = std::time::Duration::from_micros(watchdog_usec);
+    if let Some(watchdog_interval) = sd_notify::watchdog_enabled() {
+        let interval = watchdog_interval;
         let cancel = cancel.clone();
         tokio::spawn(async move {
             let mut ticker = tokio::time::interval(interval / 2);
             loop {
                 tokio::select! {
                     _ = ticker.tick() => {
-                        let _ = sd_notify::notify(false, &[NotifyState::Watchdog]);
+                        let _ = sd_notify::notify(&[NotifyState::Watchdog]);
                     }
                     _ = cancel.cancelled() => break,
                 }

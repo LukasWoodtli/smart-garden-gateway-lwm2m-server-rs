@@ -17,7 +17,8 @@ use std::{
 use coap_lite::{
     CoapOption, MessageClass, MessageType, Packet, RequestType as Method, ResponseType as Status,
 };
-use rand_core::RngCore;
+use getrandom::SysRng;
+use rand_core::{Rng, UnwrapErr};
 use tokio::{
     net::UdpSocket,
     sync::{mpsc, oneshot},
@@ -802,7 +803,7 @@ async fn handle_bootstrap(
         let registry = bootstrap_registry.clone();
         let read = async move {
             // Device needs 0.5–3 s after sending /bs to open its receive socket.
-            let delay_ms = 500 + rand_core::OsRng.next_u32() % 2501;
+            let delay_ms = 500 + UnwrapErr(SysRng).next_u32() % 2501;
             tokio::time::sleep(Duration::from_millis(delay_ms as u64)).await;
             match read_security_object(&socket, &registry, addr, token, mid).await {
                 Ok(()) => {

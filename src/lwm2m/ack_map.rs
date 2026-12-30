@@ -18,7 +18,8 @@ use std::{
 };
 
 use coap_lite::{MessageClass, Packet};
-use rand_core::{OsRng, RngCore};
+use getrandom::SysRng;
+use rand_core::{Rng, UnwrapErr};
 use tokio::sync::{oneshot, Mutex};
 
 use super::token_array;
@@ -45,7 +46,7 @@ impl Default for AckMap {
             responses: Arc::default(),
             // Random start (as in Wakaama), so MIDs from before a restart are
             // not reused within the device's dedup window.
-            mids: Arc::new(AtomicU16::new(OsRng.next_u32() as u16)),
+            mids: Arc::new(AtomicU16::new(UnwrapErr(SysRng).next_u32() as u16)),
         }
     }
 }
