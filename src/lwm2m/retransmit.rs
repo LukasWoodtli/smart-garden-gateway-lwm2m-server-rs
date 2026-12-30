@@ -6,7 +6,8 @@
 
 use std::time::Duration;
 
-use rand_core::{OsRng, RngCore};
+use getrandom::SysRng;
+use rand_core::{Rng, UnwrapErr};
 
 /// RFC 7252 ACK_TIMEOUT, also used by Wakaama.
 pub const ACK_TIMEOUT: Duration = Duration::from_secs(2);
@@ -26,7 +27,7 @@ pub fn ack_timeouts(max_retransmit: u32) -> impl Iterator<Item = Duration> {
 
 /// A random number in [0, 1].
 fn random_fraction() -> f64 {
-    f64::from(OsRng.next_u32()) / f64::from(u32::MAX)
+    f64::from(UnwrapErr(SysRng).next_u32()) / f64::from(u32::MAX)
 }
 
 #[cfg(test)]

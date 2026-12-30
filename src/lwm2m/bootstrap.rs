@@ -13,11 +13,16 @@ use std::{
 };
 
 use aes::{
-    cipher::{BlockEncrypt, KeyInit},
+    cipher::{BlockCipherEncrypt, KeyInit},
     Aes128,
 };
-use p256::{ecdh::diffie_hellman, elliptic_curve::sec1::ToEncodedPoint, PublicKey, SecretKey};
-use rand_core::OsRng;
+use getrandom::SysRng;
+use p256::{
+    ecdh::diffie_hellman,
+    elliptic_curve::{sec1::ToSec1Point, Generate},
+    PublicKey, SecretKey,
+};
+use rand_core::UnwrapErr;
 use std::collections::HashSet;
 use tokio::sync::{oneshot, Mutex};
 use tracing::{info, warn};
@@ -82,12 +87,8 @@ impl BootstrapRegistry {
 
         // Generate ephemeral P-256 keypair. The compressed public key is written
         // to /0/1/4 (Server Public Key) during bootstrap write phase.
-        let secret = SecretKey::random(&mut OsRng);
-        let pubkey_bytes = secret
-            .public_key()
-            .to_encoded_point(true)
-            .as_bytes()
-            .to_vec();
+        let secret = SecretKey::generate_from_rng(&mut UnwrapErr(SysRng));
+        let pubkey_bytes = secret.public_key().to_sec1_point(true).as_bytes().to_vec();
         info!(pubkey = %hex(&pubkey_bytes), "Bootstrap: generated ephemeral server P-256 keypair");
 
         Self {
@@ -380,8 +381,8 @@ fn parse_p256_pubkey(bytes: &[u8]) -> crate::error::Result<PublicKey> {
     let cert = x509_cert::Certificate::from_der(bytes)
         .map_err(|e| crate::error::Error::Bootstrap(format!("X.509 decode: {e}")))?;
     let spki_der = cert
-        .tbs_certificate
-        .subject_public_key_info
+        .tbs_certificate()
+        .subject_public_key_info()
         .to_der()
         .map_err(|e| crate::error::Error::Bootstrap(format!("SPKI encode: {e}")))?;
     PublicKey::from_public_key_der(&spki_der)
@@ -400,7 +401,7 @@ pub fn encrypt_network_key(
     device_pubkey_bytes: &[u8],
     network_key: &[u8],
 ) -> crate::error::Result<Vec<u8>> {
-    use rand_core::RngCore;
+    use rand_core::Rng;
 
     let device_pubkey = parse_p256_pubkey(device_pubkey_bytes)?;
 
@@ -409,7 +410,7 @@ pub fn encrypt_network_key(
 
     // Build the 32-byte plaintext.
     let mut plaintext = [0u8; 32];
-    OsRng.fill_bytes(&mut plaintext[..14]); // 14 random prefix bytes
+    UnwrapErr(SysRng).fill_bytes(&mut plaintext[..14]); // 14 random prefix bytes
     plaintext[14..30].copy_from_slice(&network_key[..16]);
     let crc = crc16_xmodem(&plaintext[..30]);
     plaintext[30] = (crc >> 8) as u8; // big-endian CRC
@@ -516,7 +517,7 @@ pub fn validate_device_certificate(cert_der: &[u8], endpoint: &str) -> crate::er
         .find_map(|pem| {
             let der = pem_to_der(pem).ok()?;
             let ca_cert = x509_cert::Certificate::from_der(&der).ok()?;
-            if ca_cert.tbs_certificate.subject == cert.tbs_certificate.issuer {
+            if ca_cert.tbs_certificate().subject() == cert.tbs_certificate().issuer() {
                 Some(ca_cert)
             } else {
                 None
@@ -599,8 +600,8 @@ fn cert_verify_signature(
     use x509_cert::der::Encode;
 
     let ca_spki_der = ca
-        .tbs_certificate
-        .subject_public_key_info
+        .tbs_certificate()
+        .subject_public_key_info()
         .to_der()
         .map_err(|e| crate::error::Error::Bootstrap(format!("CA SPKI encode: {e}")))?;
     let vk = VerifyingKey::from_public_key_der(&ca_spki_der)
@@ -613,7 +614,7 @@ fn cert_verify_signature(
 
     // cert.signature is a BIT STRING; as_bytes() strips the leading unused-bits octet.
     let sig_bytes = cert
-        .signature
+        .signature()
         .as_bytes()
         .ok_or_else(|| crate::error::Error::Bootstrap("cert signature not octet-aligned".into()))?;
     let sig = Signature::from_der(sig_bytes)
@@ -668,7 +669,7 @@ fn cert_check_sgtin(cert: &x509_cert::Certificate, endpoint: &str) -> crate::err
 /// Return the raw value bytes (OctetString content) of the first extension whose
 /// OID matches the given encoded OID bytes (DER content, without tag and length).
 fn find_extension<'a>(cert: &'a x509_cert::Certificate, oid_content: &[u8]) -> Option<&'a [u8]> {
-    let exts = cert.tbs_certificate.extensions.as_deref()?;
+    let exts = cert.tbs_certificate().extensions()?;
     exts.iter().find_map(|e| {
         // e.extn_id is an ObjectIdentifier; its DER encoding is 06 <len> <oid_content>.
         // We compare the raw arc bytes directly.
@@ -910,7 +911,7 @@ fn hex(bytes: &[u8]) -> String {
 pub(crate) mod tests {
     use super::*;
     use aes::{
-        cipher::{BlockDecrypt, KeyInit},
+        cipher::{BlockCipherDecrypt, KeyInit},
         Aes128,
     };
 
@@ -950,7 +951,7 @@ pub(crate) mod tests {
     fn assert_pubkey_from_cert(cert_der_hex: &str, expected_uncompressed_hex: &str) {
         let cert_der = from_hex(cert_der_hex);
         let pubkey = parse_p256_pubkey(&cert_der).expect("parse_p256_pubkey");
-        let got = pubkey.to_encoded_point(false);
+        let got = pubkey.to_sec1_point(false);
         let expected = from_hex(expected_uncompressed_hex);
         assert_eq!(got.as_bytes(), expected.as_slice());
     }
@@ -975,7 +976,7 @@ pub(crate) mod tests {
         let network_key = [0x42u8; 16];
 
         // Server side: generate ephemeral keypair and encrypt.
-        let server_secret = SecretKey::random(&mut OsRng);
+        let server_secret = SecretKey::generate_from_rng(&mut UnwrapErr(SysRng));
         let server_pubkey = server_secret.public_key();
         let ciphertext =
             encrypt_network_key(&server_secret, &cert_der, &network_key).expect("encrypt");
