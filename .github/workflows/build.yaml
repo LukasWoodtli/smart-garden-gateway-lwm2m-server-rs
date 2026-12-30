@@ -25,6 +25,8 @@ jobs:
   build:
     name: Build and Test
     runs-on: ubuntu-26.04
+    permissions:
+      pull-requests: write # Required to post a review comment.
     strategy:
       matrix:
         rust: ["1.94.1"]  # Rust version for Yocto Wrynose
@@ -59,6 +61,17 @@ jobs:
 
       - name: Check Rust format
         run: cargo fmt --all -- --check
+
+      - name: Publish executable size
+        if: github.event_name == 'pull_request'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        run: |
+          cargo build --release
+          size_msg=$(echo "Executable size (release): $(ls -lh target/release/lwm2mserver-rs | awk '{ print $5 }') ($(stat -c '%s' target/release/lwm2mserver-rs))")
+          echo $size_msg
+          gh pr review "$PR_NUMBER" --repo "$GITHUB_REPOSITORY" --comment --body "$size_msg"
 
   component-tests:
     name: Component Tests
