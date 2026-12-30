@@ -325,7 +325,7 @@ where
         };
         let retry_size = match ack.header.code {
             MessageClass::Response(Status::RequestEntityTooLarge) => {
-                block_size_hint(&ack).filter(|hint| block_size.map_or(true, |size| *hint < size))
+                block_size_hint(&ack).filter(|hint| block_size.is_none_or(|size| *hint < size))
             }
             MessageClass::Response(Status::RequestEntityIncomplete) => block_size,
             _ => None,
