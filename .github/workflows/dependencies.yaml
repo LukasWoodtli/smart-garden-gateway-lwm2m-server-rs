@@ -24,20 +24,5 @@ jobs:
       with:
         persist-credentials: false
 
-    - name: Install Rust
-      run: |
-        rustup install stable
-        rustup default stable
-
-    - name: Cache Rust build
-      uses: Swatinem/rust-cache@c19371144df3bb44fab255c43d04cbc2ab54d1c4 # v2.9.1
-
-    - name: Install Tools
-      run: |
-        cargo --version
-        # ~/.cargo/bin is cached, so this only compiles on a cache miss
-        which cargo-machete || cargo install cargo-machete
-
     - name: Run cargo machete
-      run: |
-        cargo machete
+      uses: bnjbvr/cargo-machete@431e75731b681a69a4cfdeb1315b505778bb5c70 # v0.10.1
