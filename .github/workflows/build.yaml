@@ -113,6 +113,7 @@ jobs:
           latest=$(git ls-remote "https://github.com/$COMPONENT_TESTS_REPO" refs/heads/main | cut -f1)
           if [ "$latest" = "$COMPONENT_TESTS_REF" ]; then
             echo "COMPONENT_TESTS_REF is up to date."
+            gh pr review "$PR_NUMBER" --repo "$GITHUB_REPOSITORY" --comment --body "Component tests are on latest commit in main"  
             exit 0
           fi
           echo "::warning::COMPONENT_TESTS_REF is $COMPONENT_TESTS_REF, but main of $COMPONENT_TESTS_REPO is $latest."
