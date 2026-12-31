@@ -1188,6 +1188,26 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn very_large_put_is_split_into_blocks_and_reassembles() {
+        let mock = MockDevice::new(Status::Changed);
+        let calls = Arc::clone(&mock.calls);
+        let mut svc = BlockWriteLayer.layer(mock);
+
+        let payload: Vec<u8> = (0..100_000u32).map(|i| (i % 251) as u8).collect();
+        svc.ready()
+            .await
+            .unwrap()
+            .call(exchange(put_packet(&payload), any_peer()))
+            .await
+            .unwrap();
+
+        let calls = calls.lock().unwrap();
+        assert!(calls.iter().all(|p| p.payload.len() <= BLOCK_THRESHOLD));
+        let reassembled: Vec<u8> = calls.iter().flat_map(|p| p.payload.clone()).collect();
+        assert_eq!(reassembled, payload);
+    }
+
+    #[tokio::test]
     async fn block_write_fires_first_ack_after_first_continue() {
         let mut svc = BlockWriteLayer.layer(MockDevice::new(Status::Changed));
 
