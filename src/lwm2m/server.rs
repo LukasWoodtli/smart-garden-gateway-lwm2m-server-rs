@@ -57,7 +57,12 @@ static INTERNAL_OP_ID: AtomicU32 = AtomicU32::new(0x8000_0000);
 const BS_PATH: &str = "bs";
 const DP_PATH: &str = "dp";
 const RD_PATH: &str = "rd";
-const MAX_PACKET: usize = 1500;
+/// Largest CoAP message the server accepts: `LWM2M_COAP_MAX_MESSAGE_SIZE` of
+/// the Python server's Wakaama build.
+pub(super) const MAX_MESSAGE_SIZE: usize = 1024;
+/// One byte more than [`MAX_MESSAGE_SIZE`], so an oversized datagram is not
+/// silently cut to the limit.
+const RECV_BUFFER_SIZE: usize = MAX_MESSAGE_SIZE + 1;
 /// Upper bound for packets handled at the same time. When it is reached, the
 /// receive loop waits, so a burst cannot spawn an unbounded number of tasks.
 const MAX_CONCURRENT_PACKETS: usize = 64;
@@ -368,7 +373,7 @@ async fn serve(ctx: ServerCtx, cancel: CancellationToken) -> Result<()> {
     let acks = ctx.client_acks.clone();
     let mut service = coap_service(ctx);
 
-    let mut buf = vec![0u8; MAX_PACKET];
+    let mut buf = vec![0u8; RECV_BUFFER_SIZE];
     // Packets are handled concurrently so a slow handler cannot stall the
     // receive loop.
     let mut tasks: JoinSet<std::result::Result<Reply, ServerError>> = JoinSet::new();
@@ -391,8 +396,8 @@ async fn serve(ctx: ServerCtx, cancel: CancellationToken) -> Result<()> {
 }
 
 /// Waits for a free handler slot, then receives the next datagram and starts
-/// handling it. Datagrams that are not valid CoAP are dropped; a malformed
-/// CON is rejected with RST.
+/// handling it. Datagrams that are too large or not valid CoAP are dropped; a
+/// malformed CON is rejected with RST.
 async fn accept_packet(
     service: &mut CoapService,
     socket: &UdpSocket,
@@ -407,6 +412,10 @@ async fn accept_packet(
         }
     };
     match socket.recv_from(buf).await {
+        Ok((len, addr)) if len > MAX_MESSAGE_SIZE => {
+            warn!(%addr, "Dropping CoAP datagram larger than {MAX_MESSAGE_SIZE} bytes");
+            None
+        }
         Ok((len, addr)) => {
             debug!(%addr, bytes = len, "CoAP packet received");
             match Packet::from_bytes(&buf[..len]) {
@@ -1606,13 +1615,72 @@ mod tests {
             .await
             .unwrap();
 
-        let mut buf = [0u8; MAX_PACKET];
+        let mut buf = [0u8; RECV_BUFFER_SIZE];
         let (len, _) = tokio::time::timeout(Duration::from_secs(5), device.recv_from(&mut buf))
             .await
             .expect("valid packet after garbage must still be answered")
             .unwrap();
         let pkt = Packet::from_bytes(&buf[..len]).unwrap();
         assert_eq!(pkt.header.code, MessageClass::Response(Status::Created));
+        cancel.cancel();
+    }
+
+    fn registration_packet_of_size(mid: u16, size: usize) -> Vec<u8> {
+        let mut pkt = registration_packet(mid);
+        let empty_len = pkt.to_bytes().unwrap().len();
+        // A non-empty payload adds one byte for the payload marker.
+        pkt.payload = vec![b'a'; size - empty_len - 1];
+        let bytes = pkt.to_bytes().unwrap();
+        assert_eq!(bytes.len(), size);
+        bytes
+    }
+
+    #[tokio::test]
+    async fn serve_answers_datagram_of_max_message_size() {
+        let (ctx, _tmp, _rx) = test_ctx().await;
+        let server_addr = ctx.socket.local_addr().unwrap();
+        let device = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let cancel = CancellationToken::new();
+        tokio::spawn(serve(ctx, cancel.clone()));
+
+        let request = registration_packet_of_size(0x0060, MAX_MESSAGE_SIZE);
+        device.send_to(&request, server_addr).await.unwrap();
+
+        let mut buf = [0u8; RECV_BUFFER_SIZE];
+        let (len, _) = tokio::time::timeout(Duration::from_secs(5), device.recv_from(&mut buf))
+            .await
+            .expect("datagram of the maximum size must be answered")
+            .unwrap();
+        let response = Packet::from_bytes(&buf[..len]).unwrap();
+        assert_eq!(response.header.message_id, 0x0060);
+        cancel.cancel();
+    }
+
+    #[tokio::test]
+    async fn serve_drops_datagram_larger_than_max_message_size() {
+        let (ctx, _tmp, _rx) = test_ctx().await;
+        let server_addr = ctx.socket.local_addr().unwrap();
+        let device = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let cancel = CancellationToken::new();
+        tokio::spawn(serve(ctx, cancel.clone()));
+
+        let oversized = registration_packet_of_size(0x0061, MAX_MESSAGE_SIZE + 1);
+        device.send_to(&oversized, server_addr).await.unwrap();
+        device
+            .send_to(
+                &registration_packet(0x0062).to_bytes().unwrap(),
+                server_addr,
+            )
+            .await
+            .unwrap();
+
+        let mut buf = [0u8; RECV_BUFFER_SIZE];
+        let (len, _) = tokio::time::timeout(Duration::from_secs(5), device.recv_from(&mut buf))
+            .await
+            .expect("the datagram after the oversized one must be answered")
+            .unwrap();
+        let first_response = Packet::from_bytes(&buf[..len]).unwrap();
+        assert_eq!(first_response.header.message_id, 0x0062);
         cancel.cancel();
     }
 
@@ -1629,7 +1697,7 @@ mod tests {
         let malformed = [0x49, 0x02, 0x00, 0x50, 1, 2, 3, 4, 5, 6, 7, 8, 9];
         device.send_to(&malformed, server_addr).await.unwrap();
 
-        let mut buf = [0u8; MAX_PACKET];
+        let mut buf = [0u8; RECV_BUFFER_SIZE];
         let (len, _) = tokio::time::timeout(Duration::from_secs(5), device.recv_from(&mut buf))
             .await
             .expect("malformed CON must be rejected")
@@ -1668,7 +1736,7 @@ mod tests {
             .await
             .unwrap();
 
-        let mut buf = [0u8; MAX_PACKET];
+        let mut buf = [0u8; RECV_BUFFER_SIZE];
         let (len, _) = tokio::time::timeout(Duration::from_secs(5), device.recv_from(&mut buf))
             .await
             .expect("NON request must be answered")
@@ -1772,7 +1840,7 @@ mod tests {
             )
             .await
             .unwrap();
-        let mut buf = [0u8; MAX_PACKET];
+        let mut buf = [0u8; RECV_BUFFER_SIZE];
         let (len, _) = tokio::time::timeout(Duration::from_secs(5), device.recv_from(&mut buf))
             .await
             .expect("2.01 must not wait for the factory reset dispatch")
@@ -1843,7 +1911,7 @@ mod tests {
         assert!(!response.encrypted);
         let ack = Packet::from_bytes(&response.bytes).unwrap();
         assert_eq!(ack.header.code, MessageClass::Response(Status::Changed));
-        let mut buf = [0u8; MAX_PACKET];
+        let mut buf = [0u8; RECV_BUFFER_SIZE];
         let early = tokio::time::timeout(Duration::from_millis(50), device.recv_from(&mut buf));
         assert!(
             early.await.is_err(),
@@ -2551,7 +2619,7 @@ mod tests {
 
         let follow_up = reply.take_follow_up().expect("GET /0/0 follows reply");
         follow_up.await;
-        let mut buf = [0u8; MAX_PACKET];
+        let mut buf = [0u8; RECV_BUFFER_SIZE];
         let (len, _) = tokio::time::timeout(Duration::from_secs(1), device.recv_from(&mut buf))
             .await
             .expect("GET /0/0 sent")
@@ -2576,7 +2644,7 @@ mod tests {
             .unwrap();
         let reads = tokio::spawn(reply.take_follow_up().unwrap());
 
-        let mut buf = [0u8; MAX_PACKET];
+        let mut buf = [0u8; RECV_BUFFER_SIZE];
         let mut gets = Vec::new();
         if answer_first {
             let (len, _) = device.recv_from(&mut buf).await.unwrap();

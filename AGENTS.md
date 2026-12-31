@@ -79,7 +79,8 @@ Most of these are implemented.
   negotiate smaller blocks.
 - Separate ACK with a timeout of 22 s (`LWM2M_COAP_SEPARATE_TIMEOUT` in the
   original)
-- CoAP max message size: 1024 bytes
+- CoAP max message size: 1024 bytes (`LWM2M_COAP_MAX_MESSAGE_SIZE` in the
+  original). The server drops larger datagrams without an answer.
 - Retransmission with exponential backoff
 - Deduplication (caching)
 - CBOR, SenML-CBOR (`application/senml+cbor`), and LinkFormat
