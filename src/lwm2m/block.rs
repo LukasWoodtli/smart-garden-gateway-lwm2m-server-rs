@@ -37,14 +37,15 @@ use tracing::{error, warn};
 use super::block1::{BlockStep, UploadKey, Uploads, MAX_UPLOAD_BODY};
 use super::server::{
     is_bootstrap_request, InboundMessage, OutboundMessage, Reply, COAP_EXCHANGE_LIFETIME,
+    MAX_MESSAGE_SIZE,
 };
 
-/// RFC 7252 §4.6 DEFAULT_MAX_MESSAGE_SIZE; yields 1024-byte blocks (SZX=6).
-const MAX_TOTAL_MESSAGE_SIZE: usize = 1152;
-
+/// The block handler subtracts the message overhead from [`MAX_MESSAGE_SIZE`]
+/// and rounds down to a power of two, which yields 512-byte blocks (SZX=5), the
+/// Python server's block size.
 pub fn block_handler_config() -> BlockHandlerConfig {
     BlockHandlerConfig {
-        max_total_message_size: MAX_TOTAL_MESSAGE_SIZE,
+        max_total_message_size: MAX_MESSAGE_SIZE,
         cache_expiry_duration: COAP_EXCHANGE_LIFETIME,
     }
 }
@@ -773,6 +774,26 @@ mod tests {
 
         assert_eq!(received, body);
         assert_eq!(*calls.lock().unwrap(), 1, "follow-ups served from cache");
+    }
+
+    #[tokio::test]
+    async fn large_response_is_offered_in_512_byte_blocks() {
+        let inner = LargeContentService {
+            body: vec![7u8; 1200],
+            calls: Arc::new(Mutex::new(0)),
+        };
+        let mut svc = BlockService::new(inner, block_handler_config());
+
+        let first = svc
+            .call(make_get(None, 80))
+            .await
+            .unwrap()
+            .response
+            .unwrap();
+
+        let (block, chunk) = block2_of(&first);
+        assert_eq!(block.size(), 512);
+        assert_eq!(chunk.len(), 512);
     }
 
     #[tokio::test]
