@@ -744,4 +744,17 @@ mod tests {
         assert_eq!(coap_status_name(4, 8), "REQ_ENTITY_INCOMPLETE");
         assert_eq!(coap_status_name(4, 13), "ENTITY_TOO_LARGE");
     }
+
+    #[test]
+    fn large_string_write_payload_is_kept_whole() {
+        // The Python server's SenML-CBOR encoder overflows a 1024-byte buffer
+        // on strings of this size.
+        let value = "x".repeat(100_000);
+
+        let (bytes, content_format) =
+            encode_write_payload(&serde_json::json!({ "vs": value })).unwrap();
+
+        assert_eq!(bytes, value.as_bytes());
+        assert_eq!(content_format, 0);
+    }
 }
